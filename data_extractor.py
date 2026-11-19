@@ -880,11 +880,22 @@ class DataExtractor:
         firstname = ""
         secondname = ""
         if len(buyer_inn) == 12:
-            legal_full_name = buyer_j.get("legal_full_name", "") or ""
-            prefix_ip = "Индивидуальный предприниматель "
-            name_part = legal_full_name[len(prefix_ip):] if legal_full_name.startswith(
-                prefix_ip) else legal_full_name
-            parts = name_part.strip().split()
+            legal_full_name = (buyer_j.get("legal_full_name", "") or "").strip()
+            logger.info(
+                "ИНН=12 (legal_full_name=%s)", legal_full_name,
+            )
+
+            for prefix_ip in ("Индивидуальный предприниматель", "ИП"):
+                if legal_full_name.startswith(prefix_ip):
+                    rest = legal_full_name[len(prefix_ip):]
+                    # Префикс должен быть отдельным словом:
+                    # за ним — пробел/таб/перевод строки или конец строки.
+                    if not rest or rest[0].isspace():
+                        legal_full_name = rest.strip()
+                        logger.debug("Снят префикс ИП: %r", prefix_ip)
+                        break
+
+            parts = legal_full_name.split()
             surname = parts[0] if len(parts) > 0 else ""
             firstname = parts[1] if len(parts) > 1 else ""
             secondname = parts[2] if len(parts) > 2 else ""

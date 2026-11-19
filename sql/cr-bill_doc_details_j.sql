@@ -220,7 +220,7 @@ BEGIN
                r.Банк, r.БИК, r.Р_счет, r.К_счет,
                COALESCE(r.Грузополучатель, p.Грузополучатель),
                COALESCE(r.ОКПО, p.ОКПО),
-               p.ЮрНазваниеПолн
+               COALESCE(p.ЮрНазваниеПолн, p.ЮрНазвание, r.ЮрНазвание) 
         INTO v_b_legal_name, v_b_legal_address, v_b_inn, v_b_kpp, v_b_ogrn,
              v_b_bank, v_b_bik, v_b_rs, v_b_ks,
              v_b_gp, v_b_okpo, v_b_legal_full_name
