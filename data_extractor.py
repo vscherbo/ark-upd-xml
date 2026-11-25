@@ -39,8 +39,8 @@ import errors
 import save_address
 import suggest_party
 from db_mapping import (AddressGAR, AddressRF, Bank, BillData, BillItem, Buyer,
-                        MchdData, NomerTip, PaymentDoc, Seller, Signer, Tax,
-                        TipNaim, VidNaim, VidNaimKod)
+                        MchdData, NomerTip, PaymentDoc, Seller, Signer,
+                        SoprDoc, Tax, TipNaim, VidNaim, VidNaimKod)
 from errors import build_model
 
 REGIONS_RU = {
@@ -177,22 +177,44 @@ logger = logging.getLogger(__name__)
 
 
 def _parse_date(value: Any) -> Optional[date]:
-    """Преобразует строку ISO или date в date, иначе None."""
+    """
+    Преобразует различные представления даты в datetime.date.
+
+    Поддерживаемые форматы:
+        date / datetime                    → соответствующая дата
+        '2026-11-13'                       → ISO date
+        '2026-11-13T00:00:00'              → ISO datetime
+        '2026-11-13T00:00:00+03:00'        → ISO datetime с таймзоной
+        '2026-11-13 00:00:00'              → ISO с пробелом (Python 3.11+)
+        '13.11.2026'                       → ДД.ММ.ГГГГ
+    """
     if value is None:
         return None
+
+    # datetime — раньше date, т.к. datetime является подклассом date
+    if isinstance(value, datetime):
+        return value.date()
     if isinstance(value, date):
         return value
+
     s = str(value).strip()
     if not s:
         return None
+
+    # 1. ISO date / datetime (включая 'T', таймзону, микросекунды)
     try:
-        return date.fromisoformat(s)
+        return datetime.fromisoformat(s).date()
     except ValueError:
-        try:
-            return datetime.strptime(s, "%d.%m.%Y").date()
-        except ValueError:
-            logger.warning("Не удалось разобрать дату: %r", value)
-            return None
+        pass
+
+    # 2. ДД.ММ.ГГГГ
+    try:
+        return datetime.strptime(s, "%d.%m.%Y").date()
+    except ValueError:
+        pass
+
+    logger.warning("Не удалось разобрать дату: %r", value)
+    return None
 
 
 def _parse_fio(fio: str) -> Tuple[str, str, str]:
@@ -1132,18 +1154,23 @@ class DataExtractor:
         sopr_docs: List[SoprDoc] = []
         for av in contracts.get("avans_list") or []:
             num = av.get("num")
-            d = _parse_date(av.get("date"))
-            if not num or not d:
-                logger.warning("avans_list: пропущена запись без номера/даты: %r", av)
+            raw_date = av.get("date")
+            d = _parse_date(raw_date)
+
+            if not num:
+                logger.warning(
+                    "avans_list: запись без номера пропущена: %r", av
+                )
+                continue
+            if not d:
+                logger.warning(
+                    "avans_list: запись %r — не удалось разобрать дату %r",
+                    num, raw_date,
+                )
                 continue
 
-            # Если в будущем появится информация об исправлении — сюда
-            extra_info = None
-            # if av.get("is_correction"):
-            #     extra_info = f"ИспАСЧФ №{av['correction_num']} от {av['correction_date']}"
-
             sopr_docs.append(
-                SoprDoc(name="АСЧФ", number=str(num), doc_date=d, extra_info=extra_info)
+                SoprDoc(name="АСЧФ", number=str(num), doc_date=d, extra_info=None)
             )
 
         if sopr_docs:
