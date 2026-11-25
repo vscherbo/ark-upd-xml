@@ -325,8 +325,6 @@ class UpdGenerator:
                 ИННЮЛ=data.buyer.inn,
                 КПП=data.buyer.kpp,
             )
-            if data.buyer.address:
-                self._add_address(gr_pol, data.buyer.address)
         elif len(data.buyer.inn) == 12:
             id_sv_ip = etree.SubElement(
                 id_gr_pol, "СвИП",
@@ -337,6 +335,20 @@ class UpdGenerator:
                 Фамилия=data.buyer.surname,
                 Имя=data.buyer.firstname,
                 Отчество=data.buyer.secondname,
+            )
+        else:
+            raise UpdGenerationError(
+                f"Некорректный ИНН покупателя: {data.buyer.inn!r} "
+                f"(длина {len(data.buyer.inn)}, ожидается 10 или 12)"
+            )
+
+        # Адрес грузополучателя — независимо от типа ИдСв
+        if data.buyer.address:
+            self._add_address(gr_pol, data.buyer.address)
+        else:
+            logger.warning(
+                "У покупателя (грузополучателя) отсутствует адрес — "
+                "нарушит schematron при Функция=СЧФ/СЧФДОП"
             )
 
         # 3.2 Платёжно-расчётные документы (СвПРД)
@@ -364,7 +376,6 @@ class UpdGenerator:
         # 3.4 Покупатель
         sv_pok = etree.SubElement(sv_sch, "СвПокуп")
         id_sv_pok = etree.SubElement(sv_pok, "ИдСв")
-        # TODO: при is_worker=true использовать СвФЛУч (нужен флаг в Buyer)
         if len(data.buyer.inn) == 10:
             etree.SubElement(
                 id_sv_pok, "СвЮЛУч",
@@ -372,8 +383,6 @@ class UpdGenerator:
                 ИННЮЛ=data.buyer.inn,
                 КПП=data.buyer.kpp,
             )
-            if data.buyer.address:
-                self._add_address(sv_pok, data.buyer.address)
         elif len(data.buyer.inn) == 12:
             id_sv_ip = etree.SubElement(
                 id_sv_pok, "СвИП",
@@ -384,6 +393,19 @@ class UpdGenerator:
                 Фамилия=data.buyer.surname,
                 Имя=data.buyer.firstname,
                 Отчество=data.buyer.secondname,
+            )
+        else:
+            raise UpdGenerationError(
+                f"Некорректный ИНН покупателя: {data.buyer.inn!r} "
+                f"(длина {len(data.buyer.inn)}, ожидается 10 или 12)"
+            )
+
+        if data.buyer.address:
+            self._add_address(sv_pok, data.buyer.address)
+        else:
+            logger.warning(
+                "У покупателя отсутствует адрес — "
+                "нарушит schematron при Функция=СЧФ/СЧФДОП"
             )
 
         # 3.5 ДенИзм
@@ -400,13 +422,13 @@ class UpdGenerator:
             dop = etree.SubElement(sv_sch, "ДопСвФХЖ1", **dop_attrs)
 
             # Строка 5б — реквизиты авансовых счетов-фактур
-            for doc in data.sopr_docs:
+            for sopr_doc in data.sopr_docs:
                 sopr_attrs = {
-                    "РеквНаимДок": doc.name,
-                    "РеквНомерДок": doc.number,
-                    "РеквДатаДок": _fmt_date(doc.doc_date),
+                    "РеквНаимДок": sopr_doc.name,
+                    "РеквНомерДок": sopr_doc.number,
+                    "РеквДатаДок": _fmt_date(sopr_doc.doc_date),
                 }
-                _set_opt(sopr_attrs, "РеквДопСведДок", doc.extra_info)
+                _set_opt(sopr_attrs, "РеквДопСведДок", sopr_doc.extra_info)
                 etree.SubElement(dop, "СопрДокФХЖ", **sopr_attrs)
 
         # 4. ТаблСчФакт
@@ -601,6 +623,121 @@ class UpdGenerator:
             raise UpdGenerationError(
                 f"Непредвиденная ошибка при XSD-валидации: {exc}"
             ) from exc
+
+        # Проверка schematron-подобных правил (не входят в etree.XMLSchema)
+        violations = self._check_schematron(root)
+        if violations:
+            error_file = "validation_err.txt"
+            with open(error_file, "w", encoding="utf-8") as f:
+                f.write(xml_str)
+
+            summary_lines = [
+                f"XML не прошёл бизнес-правила (schematron): "
+                f"{len(violations)} нарушений. Полный XML — в {error_file}."
+            ]
+            for i, v in enumerate(violations, 1):
+                summary_lines.append(f"  {i}. {v}")
+            summary = "\n".join(summary_lines)
+            logger.error(summary)
+            raise UpdGenerationError(summary)
+
+    def _check_schematron(self, root: etree.Element) -> list[str]:
+        """
+        Проверяет ключевые правила из <sch:pattern> XSD, которые
+        etree.XMLSchema (только структура) не проверяет.
+
+        Возвращает список человекочитаемых нарушений.
+        """
+        violations: list[str] = []
+
+        doc = root.find("Документ")
+        if doc is None:
+            return ["Отсутствует <Документ>"]
+        function = doc.get("Функция", "")
+
+        # 1. Адрес у участников при СЧФ/СЧФДОП
+        sv_sch = doc.find("СвСчФакт")
+        if sv_sch is not None and function in ("СЧФ", "СЧФДОП"):
+            for tag in ("СвПрод", "СвПокуп", "ГрузПолуч"):
+                for node in sv_sch.findall(tag):
+                    if node.find("Адрес") is None:
+                        violations.append(
+                            f"<{tag}>: отсутствует <Адрес> "
+                            f"(обязателен при Функция={function})"
+                        )
+            for gr_ot in sv_sch.findall("ГрузОт"):
+                for gr_otpr in gr_ot.findall("ГрузОтпр"):
+                    if gr_otpr.find("Адрес") is None:
+                        violations.append(
+                            "<ГрузОт>/<ГрузОтпр>: отсутствует <Адрес> "
+                            f"(обязателен при Функция={function})"
+                        )
+
+        # 2. Обязательные поля в СведТов / ВсегоОпл
+        tabl = doc.find("ТаблСчФакт")
+        if tabl is not None and function in ("СЧФ", "СЧФДОП"):
+            for item in tabl.findall("СведТов"):
+                nom = item.get("НомСтр", "?")
+                if not item.get("НаимТов"):
+                    violations.append(
+                        f"СведТов[@НомСтр={nom}]: отсутствует @НаимТов"
+                    )
+                if item.get("ОКЕИ_Тов") and not item.get("НаимЕдИзм"):
+                    violations.append(
+                        f"СведТов[@НомСтр={nom}]: @ОКЕИ_Тов задан, "
+                        f"но @НаимЕдИзм отсутствует"
+                    )
+                if item.get("ОКЕИ_Тов") and not item.get("КолТов"):
+                    violations.append(
+                        f"СведТов[@НомСтр={nom}]: @ОКЕИ_Тов задан, "
+                        f"но @КолТов отсутствует"
+                    )
+                if item.get("КолТов"):
+                    price = item.get("ЦенаТов")
+                    try:
+                        price_val = float(price) if price else 0.0
+                    except ValueError:
+                        price_val = 0.0
+                    if price_val <= 0:
+                        violations.append(
+                            f"СведТов[@НомСтр={nom}]: @КолТов задан, "
+                            f"но @ЦенаТов <= 0"
+                        )
+                if not item.get("СтТовУчНал"):
+                    violations.append(
+                        f"СведТов[@НомСтр={nom}]: отсутствует @СтТовУчНал"
+                    )
+
+            vsego = tabl.find("ВсегоОпл")
+            if vsego is not None:
+                if not vsego.get("СтТовБезНДСВсего"):
+                    violations.append("ВсегоОпл: отсутствует @СтТовБезНДСВсего")
+                if not vsego.get("СтТовУчНалВсего"):
+                    violations.append("ВсегоОпл: отсутствует @СтТовУчНалВсего")
+
+        # 3. СвПер: @ДатаПер или период
+        if function in ("СЧФДОП", "ДОП"):
+            for sv_per in root.findall(".//СвПродПер/СвПер"):
+                if not sv_per.get("ДатаПер"):
+                    if not (sv_per.get("ДатаНачПер") and sv_per.get("ДатаОконПер")):
+                        violations.append(
+                            "СвПер: отсутствует @ДатаПер и не задан период "
+                            "(@ДатаНачПер + @ДатаОконПер)"
+                        )
+
+        # 4. Подписант: @СпосПодтПолном требует соответствующего элемента
+        for podp in root.findall(".//Подписант"):
+            method = podp.get("СпосПодтПолном")
+            if method == "3" and podp.find("СвДоверЭл") is None:
+                violations.append(
+                    "Подписант: @СпосПодтПолном=3, но отсутствует <СвДоверЭл>"
+                )
+            if method == "5" and podp.find("СвДоверБум") is None:
+                violations.append(
+                    "Подписант: @СпосПодтПолном=5, но отсутствует <СвДоверБум>"
+                )
+
+        return violations
 
     # ------------------------------------------------------------------
 
