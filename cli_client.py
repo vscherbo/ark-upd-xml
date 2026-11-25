@@ -5,9 +5,16 @@ cli_client.py - CLI-инструмент для генерации УПД.
 """
 
 import argparse
+import hashlib
 import logging
 import os
+import re
+import shutil
+import signal
 import sys
+import threading
+from contextlib import contextmanager
+from datetime import date
 from pathlib import Path
 
 import paramiko
@@ -181,8 +188,213 @@ def main():
         logger.exception("Непредвиденная ошибка при генерации УПД")
         sys.exit(2)
     else:
-        _scp(output_path)
+        # _scp(output_path)
+        bill_no = str(bill_data.bill_number)
+        bill_no = f'{bill_no[:4]}-{bill_no[4:]}'
+        cp_nfs(output_path, bill_data.seller.firm, bill_no)
         print(filename)  # IMPORTANT, used in PG
+
+
+# ----------------------------------------------------------------------------
+# Конфигурация
+# ----------------------------------------------------------------------------
+BASE_DIR = Path("/opt/EDO")                       # точка монтирования NFS
+SELLERS = {"КСЗ", "ТДЭС", "ОСЗ"}                  # новые фирмы — дописывать сюда
+INVOICE_RE = re.compile(r"^\d+-\d{4,5}$")         # 5530-10069, 1234-12345
+NFS_TIMEOUT = 15                                  # секунд на одну NFS-операцию
+
+
+# ----------------------------------------------------------------------------
+# Таймаут для NFS-операций
+# ----------------------------------------------------------------------------
+class NfsTimeout(TimeoutError):
+    """Истёк таймаут ожидания NFS (часто — stale handle)."""
+
+
+@contextmanager
+def _nfs_timeout(seconds: int, what: str):
+    """
+    Оборачивает одну NFS-операцию таймаутом.
+    SIGALRM прерывает зависший syscall — работает только в главном потоке.
+    В фоновом потоке таймаут отключён (с предупреждением в лог).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        logger.warning("NFS-таймаут недоступен в фоновом потоке: %s", what)
+        yield
+        return
+
+    def _handler(signum, frame):
+        raise NfsTimeout(f"Таймаут {seconds}с при NFS-операции: {what}")
+
+    old = signal.signal(signal.SIGALRM, _handler)
+    signal.setitimer(signal.ITIMER_REAL, seconds)
+    try:
+        yield
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+
+
+# ----------------------------------------------------------------------------
+# Проверки и утилиты
+# ----------------------------------------------------------------------------
+def _read_mount_fstype(mount_point: Path):
+    """Тип ФС из /proc/mounts для точки монтирования (или None)."""
+    mp = os.path.realpath(str(mount_point))
+    try:
+        with open("/proc/mounts", "r", encoding="utf-8") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and os.path.realpath(parts[1]) == mp:
+                    return parts[2]
+    except OSError:
+        return None
+    return None
+
+
+def _is_nfs_mounted(mount_point: Path) -> bool:
+    """
+    True, если mount_point — реально смонтированная NFS-шара.
+    Защита от ложного успеха: если fstab не смонтировал шару и под точкой
+    монтирования лежит локальный каталог, копирование отменяется.
+    """
+    try:
+        with _nfs_timeout(NFS_TIMEOUT, "ismount"):
+            is_mp = os.path.ismount(os.path.realpath(str(mount_point)))
+    except (OSError, NfsTimeout) as e:
+        logger.error("NFS: ismount(%s) не удался: %s", mount_point, e)
+        return False
+    if not is_mp:
+        logger.error("NFS: %s не является точкой монтирования — копирование отменено",
+                     mount_point)
+        return False
+
+    fstype = _read_mount_fstype(mount_point)
+    if fstype is None:
+        logger.error("NFS: не удалось определить тип ФС для %s", mount_point)
+        return False
+    if fstype not in ("nfs", "nfs4"):
+        logger.error("NFS: %s смонтирован как %s, а не nfs/nfs4", mount_point, fstype)
+        return False
+
+    try:
+        with _nfs_timeout(NFS_TIMEOUT, "statvfs"):
+            os.statvfs(str(mount_point))
+    except (OSError, NfsTimeout) as e:
+        logger.error("NFS: %s недоступен (statvfs): %s", mount_point, e)
+        return False
+    return True
+
+
+def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str) -> Path:
+    """
+    Каталог назначения.
+    ТЕКУЩАЯ ИЕРАРХИЯ:  BASE_DIR/<seller>/<YYYY-MM-DD>/<bill_number>/
+                       например /opt/EDO/КСЗ/2026-11-25/5530-10069/
+
+    run_date — дата ПОЛУЧЕНИЯ результата (date.today()), не имеет отношения
+    к дате счёта или дате УПД. Пользователь должен знать, в какой папке
+    искать сегодняшний результат.
+
+    # ---------------------------------------------------------------------
+    # Как поменять иерархию (если попросят «сначала дата, потом продавец»):
+    #   return base_dir / run_date / seller / bill_number
+    # Как добавить уровень типа документа (УПД/УКД/...) первым:
+    #   return base_dir / "УПД" / seller / run_date / bill_number
+    # ---------------------------------------------------------------------
+    """
+    return base_dir / seller / run_date / bill_number
+
+
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+# ----------------------------------------------------------------------------
+# Основная функция
+# ----------------------------------------------------------------------------
+def cp_nfs(output_path, seller_firm: str, bill_number: str) -> Path:
+    """
+    Копирует XML-УПД на NFS-шару в автоматически создаваемый подкаталог:
+        BASE_DIR/<seller_firm>/<сегодня YYYY-MM-DD>/<bill_number>/<filename>
+
+    Параметры
+    ---------
+    output_path : путь к локальному XML (str | Path).
+    seller_firm : аббревиатура продавца (КСЗ/ТДЭС/ОСЗ/...).
+    bill_number : номер счёта вида "5530-10069" (4–5 цифр после дефиса).
+
+    Возвращает путь к скопированному файлу на шаре.
+    Бросает исключение при любой ошибке — «молчаливого успеха» не бывает.
+    """
+    src = Path(output_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"Исходный файл не найден: {src}")
+
+    # --- валидация реквизитов --- ? Лишнее
+    if seller_firm not in SELLERS:
+        raise ValueError(
+            f"Неизвестный продавец {seller_firm!r}. "
+            f"Разрешённые: {sorted(SELLERS)}. "
+            f"Чтобы добавить новую фирму — допишите её в SELLERS."
+        )
+    if not bill_number or not INVOICE_RE.match(bill_number):
+        raise ValueError(f"Некорректный номер счёта: {bill_number!r}")
+
+    # Дата получения результата — жёстко «сегодня», чтобы пользователь
+    # знал, в какой каталог смотреть. НЕ связана с датой счёта/УПД.
+    run_date = date.today().isoformat()
+
+    # --- проверка, что шара реально смонтирована ---
+    if not _is_nfs_mounted(BASE_DIR):
+        raise RuntimeError(f"NFS-шара недоступна: {BASE_DIR}")
+
+    # --- создание каталогов ---
+    dest_dir = _build_dest_dir(BASE_DIR, seller_firm, run_date, bill_number)
+    try:
+        with _nfs_timeout(NFS_TIMEOUT, "mkdir"):
+            dest_dir.mkdir(parents=True, exist_ok=True)
+    except (OSError, NfsTimeout) as e:
+        raise RuntimeError(f"Не удалось создать каталог {dest_dir}: {e}") from e
+
+    dest = dest_dir / src.name
+    tmp = dest_dir / f"{src.name}.{os.getpid()}.part"
+
+    # --- атомарное копирование (temp + rename в пределах одной ФС) ---
+    try:
+        with _nfs_timeout(NFS_TIMEOUT, "copy"):
+            shutil.copy2(src, tmp)
+        with _nfs_timeout(NFS_TIMEOUT, "rename"):
+            os.replace(tmp, dest)
+    except (OSError, NfsTimeout) as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise RuntimeError(f"Ошибка копирования {src} -> {dest}: {e}") from e
+
+    # --- верификация (читаем обратно с шары) ---
+    try:
+        with _nfs_timeout(NFS_TIMEOUT, "verify-stat"):
+            if not dest.is_file():
+                raise RuntimeError(f"После копирования файл отсутствует: {dest}")
+            if dest.stat().st_size != src.stat().st_size:
+                raise RuntimeError("Размер скопированного файла не совпадает")
+        with _nfs_timeout(NFS_TIMEOUT, "verify-sha256"):
+            src_hash = _sha256(src)
+        with _nfs_timeout(NFS_TIMEOUT, "verify-sha256"):
+            dst_hash = _sha256(dest)
+        if src_hash != dst_hash:
+            raise RuntimeError(f"Контрольная сумма не совпадает: {dest}")
+    except (OSError, NfsTimeout) as e:
+        raise RuntimeError(f"Ошибка верификации копии {dest}: {e}") from e
+
+    logger.info("Скопировано на NFS: %s -> %s", src, dest)
+    return dest
 
 
 def _scp(arg_file):

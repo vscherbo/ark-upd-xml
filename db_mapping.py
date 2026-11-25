@@ -85,6 +85,7 @@ class Seller(BaseModel):
     prefix: Optional[str] = Field(None, description="Префикс в счёт")
     address: Union[AddressRF, AddressGAR] = Field(..., description="Адрес")
     edo_id: str = Field(..., description="ЭДО Ид")
+    firm: str = Field(..., description="Фирма аббр")
     # Дополнительные реквизиты, если нужны
     short_name: Optional[str] = Field(None, description="Сокращенное наименование")
     opf_code: Optional[str] = Field(None, description="Код ОПФ")

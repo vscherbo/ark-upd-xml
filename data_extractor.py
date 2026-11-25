@@ -860,6 +860,7 @@ class DataExtractor:
             ogrn=seller_j.get("ogrn"),
             okpo=seller_j.get("okpo"),
             prefix=document.get("prefix"),
+            firm=document.get("firm"),
             address=seller_address,
             edo_id=seller_edo_id,
         )
