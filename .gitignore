@@ -3,3 +3,11 @@
 *.xlsx
 *.csv
 __pycache__
+*.txt
+*.pdf
+*.json
+*.log
+*.zip
+*.tar
+*.gz
+
