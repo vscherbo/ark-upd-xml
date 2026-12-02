@@ -109,7 +109,7 @@ def main():
     parser.add_argument(
         "--edo-prefix",
         type=str,
-        default="2LT",
+        default="2AE",
         help="для какой системы ЭДО",
     )
     parser.add_argument(

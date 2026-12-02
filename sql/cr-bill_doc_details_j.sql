@@ -55,6 +55,7 @@ DECLARE
     v_b_legal_address    varchar;
     v_b_inn              varchar;
     v_b_kpp              varchar;
+    v_b_ent_code         varchar;
     v_b_ogrn             varchar;
     v_b_bank             varchar;
     v_b_bik              varchar;
@@ -258,10 +259,11 @@ BEGIN
                r.Банк, r.БИК, r.Р_счет, r.К_счет,
                COALESCE(r.Грузополучатель, p.Грузополучатель),
                COALESCE(r.ОКПО, p.ОКПО),
-               COALESCE(p.ЮрНазваниеПолн, p.ЮрНазвание, r.ЮрНазвание) 
+               COALESCE(p.ЮрНазваниеПолн, p.ЮрНазвание, r.ЮрНазвание),
+               p.Код
         INTO v_b_legal_name, v_b_legal_address, v_b_inn, v_b_kpp, v_b_ogrn,
              v_b_bank, v_b_bik, v_b_rs, v_b_ks,
-             v_b_gp, v_b_okpo, v_b_legal_full_name
+             v_b_gp, v_b_okpo, v_b_legal_full_name, v_b_ent_code
         FROM Предприятия p
         JOIN Реквизиты r ON p.Код = r.Код
         WHERE КодРеквизитов = kr;
@@ -502,6 +504,7 @@ BEGIN
             'legal_address',  v_b_legal_address,
             'inn',            v_b_inn,
             'kpp',            v_b_kpp,
+            'ent_code',       v_b_ent_code,
             'ogrn',           v_b_ogrn,
             'bank',           v_b_bank,
             'bik',            v_b_bik,

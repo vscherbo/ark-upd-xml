@@ -145,6 +145,7 @@ class Buyer(BaseModel):
     kpp: str = Field(..., description="КПП")
     ogrn: str = Field(..., description="ОГРН")
     address: Union[AddressRF, AddressGAR] = Field(..., description="Адрес")
+    ent_code: str = Field(..., description="Код Предприятия")
     edo_id: str = Field(..., description="ЭДО Ид")
     surname: Optional[str] = Field(None, description="Фамилия")
     firstname: Optional[str] = Field(None, description="Имя")

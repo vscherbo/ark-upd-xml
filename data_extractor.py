@@ -501,7 +501,7 @@ class DataExtractor:
         use_json: bool = False,
         json_path: str = "sample_data.json",
         address_format: str = "rf",
-        edo_prefix: str = "2LT",
+        edo_prefix: str = "2AE",
     ):
         self.use_json = use_json
         self.json_path = json_path
@@ -535,6 +535,36 @@ class DataExtractor:
             logger.warning(
                 "%s: edo_id не найден (prefix=%s, ИНН=%s, КПП=%s)",
                 kind, self.edo_prefix, inn, kpp,
+            )
+            return None
+
+        logger.debug("%s: edo_id=%s", kind, edo_id)
+        return edo_id
+
+    def _fetch_buyer_edo_id(self, kode: int) -> Optional[str]:
+        """
+        Возвращает edo_id контрагента или None, если записи нет.
+
+        Args:
+            kode: "Код Предприятия".
+        """
+        kind = "покупатель"
+        rows = self.pg.callproc(
+            "arc_energo.edo_id_ark", (kode, )
+        )
+        if not rows:
+            logger.warning(
+                "%s: функция arc_energo.edo_id_ark не вернула строк "
+                "(kode=%s)",
+                kind, kode,
+            )
+            return None
+
+        edo_id = rows[0].get("edo_id_ark")
+        if not edo_id:
+            logger.warning(
+                "%s: edo_id не найден (kode=%s)",
+                kind, kode,
             )
             return None
 
@@ -872,6 +902,7 @@ class DataExtractor:
         is_worker = bool(buyer_j.get("is_worker"))
         buyer_inn = (buyer_j.get("inn") or "").strip()
         buyer_kpp = (buyer_j.get("kpp") or "").strip()
+        buyer_ent_code = (buyer_j.get("ent_code") or "").strip()
 
         if is_worker:
             # TODO: реализовать ветку СвФЛУч для покупателя-физлица.
@@ -891,7 +922,8 @@ class DataExtractor:
                 "невозможно определить edo_id"
             )
 
-        buyer_edo_id = self._fetch_edo_id("Покупатель", buyer_inn, buyer_kpp)
+        # buyer_edo_id = self._fetch_edo_id("Покупатель", buyer_inn, buyer_kpp)
+        buyer_edo_id = self._fetch_buyer_edo_id(int(buyer_ent_code))
         if not buyer_edo_id:
             raise ValueError(
                 f"Невозможно сформировать УПД: не определён edo_id покупателя "
@@ -931,6 +963,7 @@ class DataExtractor:
             legal_full_name=buyer_j.get("legal_full_name", "") or "",
             inn=buyer_inn,
             kpp=buyer_kpp,
+            ent_code=buyer_ent_code,
             ogrn=buyer_resolved_ogrn or "",
             address=buyer_address,
             edo_id=buyer_edo_id,
