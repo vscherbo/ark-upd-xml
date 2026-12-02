@@ -765,6 +765,7 @@ class DataExtractor:
             FROM arc_energo."Содержание счета" bc
             LEFT JOIN arc_energo."Расход" r
                    ON r."Счет" = bc."№ счета" AND bc."КодПозиции" = r."КодПозиции"
+                   AND r."Отгружено" > 0
             WHERE bc."№ счета" = %s
             ORDER BY bc."ПозицияСчета"
             """,
