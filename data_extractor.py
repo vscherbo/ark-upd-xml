@@ -785,8 +785,15 @@ class DataExtractor:
                    bc."КодПозиции" AS kp,
                    bc."Наименование"   AS item_name,
                    -- r."Отгружено"       AS quantity,
-                   COALESCE(r."Отгружено", bc."Кол-во")       AS quantity,
-                   bc."КодОКЕИ"::text  AS mes_code,
+                   COALESCE(r."Отгружено", bc."Кол-во") AS quantity,
+                   -- bc."КодОКЕИ"::text  AS mes_code,
+                   COALESCE(bc."КодОКЕИ"::text,
+                       CASE
+                           WHEN bc."Ед Изм" LIKE 'шт%%' THEN '796'
+                           WHEN bc."Ед Изм" = 'м'     THEN '6'
+                           ELSE NULL
+                       END
+                   ) AS mes_code,
                    bc."Ед Изм"         AS mes_unit,
                    bc."ЦенаНДС"        AS price_with_vat,
                    (SELECT string_agg(mark, '^')
@@ -795,7 +802,7 @@ class DataExtractor:
             FROM arc_energo."Содержание счета" bc
             LEFT JOIN arc_energo."Расход" r
                    ON r."Счет" = bc."№ счета" AND bc."КодПозиции" = r."КодПозиции"
-                   AND r."Отгружено" > 0
+                   AND r."Отгружено" > 0 AND r."Кому" <> 'Перетусовка'
             WHERE bc."№ счета" = %s
             ORDER BY bc."ПозицияСчета"
             """,
