@@ -114,7 +114,7 @@ class UpdGenerator:
             if address.apartment:
                 attrs["Кварт"] = address.apartment
             # if address.extra_info:
-            #    attrs["ИныеСвед"] = address.extra_info
+            #     attrs["ИныеСвед"] = address.extra_info
 
             etree.SubElement(addr, "АдрРФ", **attrs)
 
