@@ -165,7 +165,7 @@ class BillItem(BaseModel):
     vat_amount: float = Field(..., description="Сумма НДС")
     total_with_vat: float = Field(..., description="Стоимость с НДС")
     # Дополнительные поля (необязательные)
-    article: Optional[int] = Field(None, description="КодСодержания")
+    ks: Optional[int] = Field(None, description="КодСодержания")
     oksm: Optional[int] = Field(..., description="Код страны по ОКСМ")
     country_origin: Optional[str] = Field(..., description="Краткое название страны")
     dt_num: Optional[str] = Field(..., description="Номер декларации на товары ДТ (б. ГТД)")

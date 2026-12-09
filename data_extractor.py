@@ -549,18 +549,26 @@ class DataExtractor:
             kode: "Код Предприятия".
         """
         kind = "покупатель"
+        if self.edo_prefix == '2LT':
+            func_name = "arc_energo.edo_id_2lt"
+            res_name = "edo_id_2lt"
+        else:
+            func_name = "arc_energo.edo_id_ark"
+            res_name = "edo_id_ark"
+
         rows = self.pg.callproc(
-            "arc_energo.edo_id_ark", (kode, )
+            func_name, (kode, )
         )
         if not rows:
             logger.warning(
-                "%s: функция arc_energo.edo_id_ark не вернула строк "
+                "%s: функция %s не вернула строк "
                 "(kode=%s)",
-                kind, kode,
+                kind, func_name, kode,
             )
             return None
 
-        edo_id = rows[0].get("edo_id_ark")
+        # edo_id = rows[0].get("edo_id_ark")
+        edo_id = rows[0].get(res_name)
         if not edo_id:
             logger.warning(
                 "%s: edo_id не найден (kode=%s)",
@@ -780,8 +788,8 @@ class DataExtractor:
         # ------------------------------------------------------------------
         items_raw = self.pg.fetch_all(
             """
-            SELECT ROW_NUMBER() OVER (ORDER BY bc."ПозицияСчета" ASC) AS row_num,
-                   bc."КодСодержания" AS article,
+            SELECT ROW_NUMBER() OVER (ORDER BY bc."КодПозиции" ASC) AS row_num,
+                   bc."КодСодержания" AS ks,
                    bc."КодПозиции" AS kp,
                    bc."Наименование"   AS item_name,
                    -- r."Отгружено"       AS quantity,
@@ -802,12 +810,13 @@ class DataExtractor:
             FROM arc_energo."Содержание счета" bc
             LEFT JOIN arc_energo."Расход" r
                    ON r."Счет" = bc."№ счета" AND bc."КодПозиции" = r."КодПозиции"
-            -- попытки ВЩ:                    AND r."Отгружено" > 0 AND r."Кому" <> 'Перетусовка'
+            -- попытки ВЩ:
+                    AND r."Отгружено" > 0 AND r."Кому" <> 'Перетусовка'
             -- ВН пустой результат для разбитых:
             JOIN arc_energo."Количество" wh ON r."КодКоличества"=wh."КодКоличества"
                                             AND bc."КодСодержания"=wh."КодСодержания"
             WHERE bc."№ счета" = %s
-            ORDER BY bc."ПозицияСчета"
+            ORDER BY bc."КодПозиции"
             """,
             (bill_no,),
         )
@@ -934,6 +943,7 @@ class DataExtractor:
 
         # buyer_edo_id = self._fetch_edo_id("Покупатель", buyer_inn, buyer_kpp)
         buyer_edo_id = self._fetch_buyer_edo_id(int(buyer_ent_code))
+
         if not buyer_edo_id:
             raise ValueError(
                 f"Невозможно сформировать УПД: не определён edo_id покупателя "
@@ -1151,35 +1161,13 @@ class DataExtractor:
                     vat_rate=vat_rate_str,
                     vat_amount=round(vat_amount, 2),
                     total_with_vat=round(total_with_vat, 2),
-                    article=row.get("article"),
+                    ks=row.get("ks"),
                     oksm=item_func.get('ОКСМ'),
                     country_origin=item_func.get('Страна'),
                     dt_num=item_func.get('gtd'),
                     kiz_list=kiz_list,
                 )
             )
-            """
-            items.append(
-                BillItem(
-                    row_num=row["row_num"],
-                    # name=row["item_name"],
-                    name=name,
-                    okei_code=str(row.get("mes_code", "796")).zfill(3),
-                    okei_name=row.get("mes_unit", "шт") or "шт",
-                    quantity=quantity,
-                    price_without_vat=round(price_without_vat, 2),
-                    total_without_vat=round(total_without_vat, 2),
-                    vat_rate=vat_rate_str,
-                    vat_amount=round(vat_amount, 2),
-                    total_with_vat=round(total_with_vat, 2),
-                    article=row.get("article"),
-                    oksm=item_func.get('ОКСМ'),
-                    country_origin=item_func.get('Страна'),
-                    dt_num=item_func.get('gtd'),
-                    kiz_list=kiz_list,
-                )
-            )
-            """
 
         # ------------------------------------------------------------------
         # 10. Платёжно-расчётные документы (СвПРД)
