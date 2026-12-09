@@ -786,8 +786,94 @@ class DataExtractor:
         # ------------------------------------------------------------------
         # 2. Позиции счёта — отдельным запросом
         # ------------------------------------------------------------------
-        items_raw = self.pg.fetch_all(
+        sql_items_split_bill = """
+            WITH bill AS (                              -- :bill_no используется ровно один раз
+                SELECT "№ счета" AS bill_no,
+                       "предок" AS parent_bill
+                FROM arc_energo."Счета"
+                WHERE "№ счета" = %s -- :bill_no
+            ),
+            main_positions AS (                         -- позиции основного счёта
+                SELECT ss."КодПозиции",
+                       ss."КодСодержания",
+                       ss."ЦенаНДС",
+                       ss."№ счета" AS parent_bill_no
+                FROM arc_energo."Содержание счета" ss
+                WHERE ss."№ счета" = (SELECT parent_bill FROM bill)
+            ),
+            date_range AS (                             -- временной диапазон отгрузок
+                SELECT min(dt)  AS dt1,
+                       max(dt)  AS dt2,
+                       Count(1) AS cnt
+                FROM (
+                    SELECT "Накладная" AS dt
+                    FROM arc_energo."Счета" b
+                    WHERE b."Накладная" IS NOT NULL
+                      AND b."предок" = (SELECT parent_bill FROM bill)
+                    ORDER BY COALESCE(b."Накладная", b."Дата счета") DESC
+                    LIMIT 2
+                ) t0
+            ),
+            shipments AS (                              -- т. Расход с учётом диапазона
+                SELECT rx."КодОтгрузки",
+                       rx."Отгружено",
+                       rx."КодПозиции"
+                FROM date_range dtq
+                CROSS JOIN arc_energo."Расход" rx
+                WHERE dtq.cnt = 1
+                   OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1 AND dtq.dt2
+            ),
+            grouped AS (                                -- агрегируем по позиции
+                SELECT
+                    so.parent_bill_no,
+                    bc."КодСодержания"                            AS ks,
+                    so."КодПозиции"                               AS kp,
+                    bc."Наименование"                             AS item_name,
+                    COALESCE(Sum(r."Отгружено"), bc."Кол-во")     AS quantity,
+                    array_agg(DISTINCT r."КодОтгрузки")
+                        FILTER (WHERE r."КодОтгрузки" IS NOT NULL) AS shipment_ids
+                FROM arc_energo."Содержание счета" bc
+                LEFT JOIN main_positions so
+                       ON bc."КодСодержания" = so."КодСодержания"
+                      AND bc."ЦенаНДС"       = so."ЦенаНДС"
+                LEFT JOIN shipments r
+                       ON so."КодПозиции" = r."КодПозиции"
+                WHERE bc."№ счета" = (SELECT bill_no FROM bill) -- :bill_no
+                GROUP BY so.parent_bill_no,
+                         bc."КодСодержания",
+                         so."КодПозиции",
+                         bc."Наименование",
+                         bc."Кол-во",
+                         bc."ПозицияСчета"
+            )
+            SELECT
+            ROW_NUMBER() OVER (ORDER BY g.kp ASC) AS row_num,
+            --bc.*,
+                g.ks,
+                g.kp,
+                g.item_name,
+                g.quantity,
+                /**/
+                COALESCE(bc."КодОКЕИ"::text,
+                    CASE
+                        WHEN bc."Ед Изм" LIKE 'шт%%' THEN '796'
+                        WHEN bc."Ед Изм" = 'м'     THEN '6'
+                        ELSE NULL
+                    END
+                ) AS mes_code,
+                bc."Ед Изм" AS mes_unit,
+                bc."ЦенаНДС"        AS price_with_vat,
+                /**/
+                (SELECT string_agg(em.mark, '^')          -- kiz вычисляется в самом конце
+                 FROM arc_energo.entering_marked em
+                 WHERE em."КодОтгрузки" = ANY (g.shipment_ids)) AS kiz
+            FROM grouped g
+            JOIN arc_energo."Содержание счета" bc ON bc."№ счета" = g.parent_bill_no
+                                                  AND g.kp = bc."КодПозиции"
+            ORDER BY g.kp;
             """
+
+        sql_items_bill = """
             SELECT ROW_NUMBER() OVER (ORDER BY bc."КодПозиции" ASC) AS row_num,
                    bc."КодСодержания" AS ks,
                    bc."КодПозиции" AS kp,
@@ -817,12 +903,27 @@ class DataExtractor:
                                             AND bc."КодСодержания"=wh."КодСодержания"
             WHERE bc."№ счета" = %s
             ORDER BY bc."КодПозиции"
-            """,
-            (bill_no,),
-        )
+            """
+
+        if str(bill_no).startswith('66'):
+            logger.info("SPLITTED bill=%s", bill_no)
+            items_raw = self.pg.fetch_all(sql_items_split_bill, (bill_no,),)
+            # logger.info('items_raw[0]=%s', items_raw[0])
+            parent_raw = self.pg.fetch_all(
+                """ SELECT "предок" AS parent_bill
+                    FROM arc_energo."Счета"
+                    WHERE "№ счета" = %s""", (bill_no,),)
+            arg_bill_no = parent_raw[0]['parent_bill']
+        else:
+            logger.info("normal bill=%s", bill_no)
+            items_raw = self.pg.fetch_all(sql_items_bill, (bill_no,),)
+            # logger.info('items_raw[0]=%s', items_raw[0])
+            arg_bill_no = bill_no
         logger.info("Найдено %d позиций", len(items_raw))
 
-        items_func = self.pg.callproc('rep.get_bill_list_gtd', (bill_no,))
+        logger.info("arg_bill_no=%s", arg_bill_no)
+        items_func = self.pg.callproc('rep.get_bill_list_gtd', (arg_bill_no,))
+        # items_func = self.pg.callproc('rep.get_bill_list_gtd', (bill_no,))
         if not items_func:
             raise ValueError(
                 f'Не удалось получить items_func для bill_no={bill_no}')
@@ -1121,6 +1222,15 @@ class DataExtractor:
         except ValueError:
             vat_rate_num = 0.22
 
+        # debug only
+        logger.info("Before kp_to_ks_name items_func has %d ", len(items_func))
+        for item in items_func:
+            if "kp" in item and "ks_name" in item:
+                logger.info('items_func, item[]: kp=%s, ks_name=%s', item["kp"], item["ks_name"])
+            else:
+                logger.warning('BAD items_func item=%s', item)
+                # logger.warning('item=%s', item)
+
         # Предварительно создаём словарь: kp -> ks_name
         kp_to_ks_name = {item["kp"]: item
                          for item in items_func if "kp" in item and "ks_name" in item}
@@ -1145,7 +1255,12 @@ class DataExtractor:
             kp_value = row.get("kp")
             item_func = kp_to_ks_name.get(kp_value)
             logger.info(f"item_func={item_func}")
-            name = item_func.get("ks_name", row.get("item_name", ""))
+            if item_func:
+                # подмена??? name = item_func.get("ks_name", row.get("item_name", ""))
+                name = row.get("item_name", "")
+            else:
+                logger.error(f"item_func is None, row={row}")
+                logger.error(f"kp_value={kp_value},  item_func is None, row={row}")
 
             items.append(
                 build_model(
