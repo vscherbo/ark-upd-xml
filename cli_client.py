@@ -183,6 +183,8 @@ def main():
         # Сообщение уже содержит всё нужное (перечень проблем XSD,
         # путь к validation_err.txt и т.п.) — traceback не нужен.
         logger.error("Не удалось сформировать УПД:\n%s", exc)
+        err_str = str(exc)
+        print(err_str, file=sys.stderr, end='', flush=True)
         sys.exit(1)
     except Exception:
         logger.exception("Непредвиденная ошибка при генерации УПД")
