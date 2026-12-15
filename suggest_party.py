@@ -46,6 +46,7 @@ def suggest_text(query: str, resource: str, api_key: str, timeout: int = 30) -> 
     resp = requests.post(
         url,
         data=json.dumps({'query': query}, ensure_ascii=False),
+        # data=json.dumps({'query': query, "division": "MUNICIPAL"}, ensure_ascii=False),
         headers=headers,
         timeout=timeout,
     )
