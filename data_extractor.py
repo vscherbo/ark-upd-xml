@@ -821,7 +821,9 @@ class DataExtractor:
                 FROM date_range dtq
                 CROSS JOIN arc_energo."Расход" rx
                 WHERE dtq.cnt = 1
-                   OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1 AND dtq.dt2
+                   -- OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1 AND dtq.dt2
+                   OR (date_trunc('day', rx."Дата") > dtq.dt1 
+                       AND date_trunc('day', rx."Дата") <= dtq.dt2)
             ),
             grouped AS (                                -- агрегируем по позиции
                 SELECT
@@ -905,6 +907,53 @@ class DataExtractor:
             ORDER BY bc."КодПозиции"
             """
 
+        sql_items_transfer_bill = """
+        WITH kiz_by_ks AS (
+            SELECT wh2."КодСодержания"               AS ks,
+                   string_agg(DISTINCT em.mark, '^') AS kiz
+              FROM arc_energo.entering_marked em
+              JOIN arc_energo."Расход"      r2  ON r2."КодОтгрузки"   = em."КодОтгрузки"
+              JOIN arc_energo."Количество"  wh2 ON wh2."КодКоличества" = r2."КодКоличества"
+             WHERE r2."Счет" IN (SELECT tb.client_bill
+                                   FROM arc_energo.transfer_bill tb
+                                  WHERE tb.transit_bill = %s)
+               AND r2."Отгружено" > 0
+               AND r2."Кому" <> 'Перетусовка'
+             GROUP BY wh2."КодСодержания"
+        )
+        SELECT ROW_NUMBER() OVER (ORDER BY bc."КодПозиции" ASC) AS row_num,
+               bc."КодСодержания"            AS ks,
+               bc."КодПозиции"               AS kp,
+               bc."Наименование"             AS item_name,
+               COALESCE(r."Отгружено", bc."Кол-во") AS quantity,
+               COALESCE(bc."КодОКЕИ"::text,
+                   CASE
+                       WHEN bc."Ед Изм" LIKE 'шт%%' THEN '796'
+                       WHEN bc."Ед Изм" = 'м'       THEN '6'
+                       ELSE NULL
+                   END)                      AS mes_code,
+               bc."Ед Изм"                   AS mes_unit,
+               bc."ЦенаНДС"                  AS price_with_vat,
+               kbk.kiz
+          FROM arc_energo."Содержание счета" bc
+          LEFT JOIN kiz_by_ks kbk
+                 ON kbk.ks = bc."КодСодержания"
+          LEFT JOIN arc_energo."Расход" r
+                 ON bc."КодПозиции" = r."КодПозиции"
+                AND r."Счет" IN (SELECT tb.client_bill
+                                   FROM arc_energo.transfer_bill tb
+                                  WHERE tb.transit_bill = %s)
+                AND r."Отгружено" > 0
+                AND r."Кому" <> 'Перетусовка'
+                /**
+          JOIN arc_energo."Количество" wh
+                 ON wh."КодКоличества"  = r."КодКоличества"
+                AND wh."КодСодержания" = bc."КодСодержания"
+                **/
+         WHERE bc."№ счета" = %s
+         ORDER BY bc."КодПозиции"
+        """
+
         if str(bill_no).startswith('66'):
             logger.info("SPLITTED bill=%s", bill_no)
             items_raw = self.pg.fetch_all(sql_items_split_bill, (bill_no,),)
@@ -914,6 +963,10 @@ class DataExtractor:
                     FROM arc_energo."Счета"
                     WHERE "№ счета" = %s""", (bill_no,),)
             arg_bill_no = parent_raw[0]['parent_bill']
+        elif str(bill_no).startswith('48'):
+            logger.info("TRANSFER bill=%s", bill_no)
+            items_raw = self.pg.fetch_all(sql_items_transfer_bill, (bill_no, bill_no, bill_no),)
+            arg_bill_no = bill_no
         else:
             logger.info("normal bill=%s", bill_no)
             items_raw = self.pg.fetch_all(sql_items_bill, (bill_no,),)
