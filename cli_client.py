@@ -305,7 +305,10 @@ def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str
     #   return base_dir / "УПД" / seller / run_date / bill_number
     # ---------------------------------------------------------------------
     """
-    return base_dir / seller / run_date / bill_number
+    if seller = 'КСЗ':
+        return base_dir / seller / run_date  # проба новой иерархии
+    else:
+        return base_dir / seller / run_date / bill_number
 
 
 def _sha256(path: Path) -> str:
