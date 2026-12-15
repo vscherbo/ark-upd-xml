@@ -201,7 +201,7 @@ def main():
 # Конфигурация
 # ----------------------------------------------------------------------------
 BASE_DIR = Path("/opt/EDO")                       # точка монтирования NFS
-SELLERS = {"КСЗ", "ТДЭС", "ОСЗ", "КИПСПБ"}        # новые фирмы — дописывать сюда
+SELLERS = {"КСЗ", "ТДЭС", "ОСЗ", "КИПСПБ", "АРКОМ"}        # новые фирмы — дописывать сюда
 INVOICE_RE = re.compile(r"^\d+-\d{4,5}$")         # 5530-10069, 1234-12345
 NFS_TIMEOUT = 15                                  # секунд на одну NFS-операцию
 
@@ -305,7 +305,7 @@ def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str
     #   return base_dir / "УПД" / seller / run_date / bill_number
     # ---------------------------------------------------------------------
     """
-    if seller == 'КСЗ' and args.edo_prefix <> '2LT':
+    if seller == 'КСЗ' and args.edo_prefix != '2LT':
         return base_dir / seller / run_date  # проба новой иерархии
     else:
         return base_dir / seller / run_date / bill_number
