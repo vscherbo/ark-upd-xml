@@ -30,7 +30,7 @@ shipments AS (                              -- т. Расход с учётом 
     FROM date_range dtq
     CROSS JOIN arc_energo."Расход" rx
     WHERE dtq.cnt = 1
-       OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1 AND dtq.dt2
+       OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1+'1 day'::interval AND dtq.dt2
 ),
 grouped AS (                                -- агрегируем по позиции
     SELECT
