@@ -193,7 +193,16 @@ def main():
         # _scp(output_path)
         bill_no = str(bill_data.bill_number)
         bill_no = f'{bill_no[:4]}-{bill_no[4:]}'
-        cp_nfs(output_path, bill_data.seller.firm, bill_no)
+        # cp_nfs(output_path, bill_data.seller.firm, bill_no)
+        try:
+            cp_nfs(output_path, bill_data.seller.firm, bill_no,
+                   edo_prefix=getattr(args, "edo_prefix", None))
+        except Exception as exc:
+            logger.error("Ошибка копирования УПД на NFS")
+            err_str = str(exc)
+            print(err_str, file=sys.stderr, end='', flush=True)
+            sys.exit(1)
+
         print(filename)  # IMPORTANT, used in PG
 
 
@@ -287,8 +296,9 @@ def _is_nfs_mounted(mount_point: Path) -> bool:
         return False
     return True
 
+def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str,
+                            edo_prefix: str | None = None) -> Path:
 
-def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str) -> Path:
     """
     Каталог назначения.
     ТЕКУЩАЯ ИЕРАРХИЯ:  BASE_DIR/<seller>/<YYYY-MM-DD>/<bill_number>/
@@ -305,11 +315,11 @@ def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str
     #   return base_dir / "УПД" / seller / run_date / bill_number
     # ---------------------------------------------------------------------
     """
-    if seller == 'КСЗ' and args.edo_prefix != '2LT':
+    logger.info("seller=%s bill=%s edo_prefix=%s", seller, bill_number, edo_prefix)
+    res = None
+    if seller == 'КСЗ' and edo_prefix != '2LT':
         return base_dir / seller / run_date  # проба новой иерархии
-    else:
-        return base_dir / seller / run_date / bill_number
-
+    return base_dir / seller / run_date / bill_number
 
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
@@ -322,7 +332,8 @@ def _sha256(path: Path) -> str:
 # ----------------------------------------------------------------------------
 # Основная функция
 # ----------------------------------------------------------------------------
-def cp_nfs(output_path, seller_firm: str, bill_number: str) -> Path:
+def cp_nfs(output_path, seller_firm: str, bill_number: str,
+                   edo_prefix: str | None = None) -> Path:
     """
     Копирует XML-УПД на NFS-шару в автоматически создаваемый подкаталог:
         BASE_DIR/<seller_firm>/<сегодня YYYY-MM-DD>/<bill_number>/<filename>
@@ -343,9 +354,7 @@ def cp_nfs(output_path, seller_firm: str, bill_number: str) -> Path:
     # --- валидация реквизитов --- ? Лишнее
     if seller_firm not in SELLERS:
         raise ValueError(
-            f"Неизвестный продавец {seller_firm!r}. "
-            f"Разрешённые: {sorted(SELLERS)}. "
-            f"Чтобы добавить новую фирму — допишите её в SELLERS."
+            f"Неизвестный продавец {seller_firm!r}. Разрешённые: {sorted(SELLERS)}."
         )
     if not bill_number or not INVOICE_RE.match(bill_number):
         raise ValueError(f"Некорректный номер счёта: {bill_number!r}")
@@ -353,18 +362,23 @@ def cp_nfs(output_path, seller_firm: str, bill_number: str) -> Path:
     # Дата получения результата — жёстко «сегодня», чтобы пользователь
     # знал, в какой каталог смотреть. НЕ связана с датой счёта/УПД.
     run_date = date.today().isoformat()
+    logger.info("cp_nfs: старт, seller=%s bill=%s date=%s src=%s",
+                seller_firm, bill_number, run_date, src)
 
-    # --- проверка, что шара реально смонтирована ---
     if not _is_nfs_mounted(BASE_DIR):
         raise RuntimeError(f"NFS-шара недоступна: {BASE_DIR}")
 
-    # --- создание каталогов ---
-    dest_dir = _build_dest_dir(BASE_DIR, seller_firm, run_date, bill_number)
+    # Сборка пути и mkdir — оборачиваем отдельно, чтобы любая ошибка
+    # (включая программные баги вроде NameError) попала в лог.
     try:
+        dest_dir = _build_dest_dir(BASE_DIR, seller_firm, run_date,
+                                   bill_number, edo_prefix=edo_prefix)
+        logger.info("cp_nfs: каталог назначения = %s", dest_dir)
         with _nfs_timeout(NFS_TIMEOUT, "mkdir"):
             dest_dir.mkdir(parents=True, exist_ok=True)
-    except (OSError, NfsTimeout) as e:
-        raise RuntimeError(f"Не удалось создать каталог {dest_dir}: {e}") from e
+    except (OSError, NfsTimeout, Exception) as e:
+        logger.exception("cp_nfs: ошибка подготовки каталога %s", dest_dir)
+        raise
 
     dest = dest_dir / src.name
     tmp = dest_dir / f"{src.name}.{os.getpid()}.part"
@@ -399,7 +413,7 @@ def cp_nfs(output_path, seller_firm: str, bill_number: str) -> Path:
         raise RuntimeError(f"Ошибка верификации копии {dest}: {e}") from e
 
     logger.info("Скопировано на NFS: %s -> %s", src, dest)
-    return dest
+    return dest    
 
 
 def _scp(arg_file):
