@@ -456,6 +456,7 @@ class UpdGenerator:
                 # sved_dt = etree.SubElement(sved, "СвДТ")
                 # etree.SubElement(sved_dt, "КодПроисх").text = str(item.oksm)
                 # etree.SubElement(sved_dt, "НомерДТ").text = str(item.dt_num)
+                logger.info('item.dt_num=%s', str(item.dt_num))
                 sved_dt = etree.SubElement(sved, "СвДТ",
                                            КодПроисх=str(item.oksm),
                                            НомерДТ=str(item.dt_num),

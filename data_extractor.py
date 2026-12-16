@@ -822,7 +822,7 @@ class DataExtractor:
                 CROSS JOIN arc_energo."Расход" rx
                 WHERE dtq.cnt = 1
                    -- OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1 AND dtq.dt2
-                   OR (date_trunc('day', rx."Дата") > dtq.dt1 
+                   OR (date_trunc('day', rx."Дата") > dtq.dt1
                        AND date_trunc('day', rx."Дата") <= dtq.dt2)
             ),
             grouped AS (                                -- агрегируем по позиции
@@ -1315,6 +1315,7 @@ class DataExtractor:
                 logger.error(f"item_func is None, row={row}")
                 logger.error(f"kp_value={kp_value},  item_func is None, row={row}")
 
+            logger.info(f"GTD={item_func.get('gtd')}")
             items.append(
                 build_model(
                     BillItem,
