@@ -755,6 +755,164 @@ class DataExtractor:
             extra_info=_compose_extra_info(row),
         )
 
+    def _build_kiz_map(
+        self, bill_no: int, parent_bill: Optional[int]
+    ) -> Tuple[Dict[Tuple[int, Optional[str]], List[str]], Dict[int, List[str]]]:
+        """
+        Собирает КИЗ из arc_energo.entering_marked, привязанные к позициям счёта,
+        через цепочку:
+            Расход.КодОтгрузки → entering_marked.mark
+            Расход.КодКоличества → Количество.КодКоличества
+            Количество.КодПрихода → Приход.КодПрихода
+            Приход.order_id → invoice.order_id → invoice.gtd
+            invoice.id → invoice_item.inv_id, invoice_item.ks = Приход.КодСодержания
+
+        Возвращает два словаря:
+            kiz_by_kp_gtd : {(kp, gtd): [kiz, ...]}   — точное сопоставление
+            kiz_by_kp     : {kp: [kiz, ...]}          — объединение по всем gtd (fallback)
+
+        ВАЖНО про kp:
+          • Для split-счетов (66*) items_func возвращает kp = КодПозР = sp."КодПозиции"
+            (КодПозиции ДОЧЕРНЕГО счёта). А Расход лежит на РОДИТЕЛЬСКОМ счёте
+            (parent_bill). Поэтому здесь делаем переход
+                sp."КодПозиции" → ss."КодПозиции" → Расход."КодПозиции"
+            через тот же join, что и в rep.get_bill_list_split_name_gtd
+            (COALESCE(sp.КодСодержания,0)=COALESCE(ss.КодСодержания,0) OR
+             sp.Наименование=ss.Наименование).
+          • Для обычных счетов (и 48*) items_func возвращает kp = КодПозиции того же
+            счёта, что и Расход — прямой join.
+
+        ОГРАНИЧЕНИЕ (осознанное упрощение):
+          В функции rep.get_bill_list_split_name_gtd при матчинге invoice_item
+          есть фильтр `(it.dt_end IS NULL OR dt_end > rs.Накладная)`. Здесь он
+          НЕ воспроизводится: КИЗ — это физический атрибут отгрузки, он не
+          зависит от срока действия записи invoice_item. Если одна позиция
+          счёта могла черпаться из двух invoice_item с разным dt_end — теоретически
+          можно получить лишние КИЗ; на практике это редкий кейс, и его
+          неоднозначность будет видна по логу (warning о fallback).
+        """
+        if parent_bill is not None:
+            # ---------- SPLIT (66*): kp — дочерний, Расход — на родительском ----------
+            sql_kiz_split = """
+                SELECT sp."КодПозиции"                   AS kp,
+                       i.gtd,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" sp
+                  JOIN arc_energo."Содержание счета" ss
+                       ON (COALESCE(sp."КодСодержания", 0) = COALESCE(ss."КодСодержания", 0)
+                           OR sp."Наименование" = ss."Наименование")
+                      AND ss."№ счета" = %s
+                  JOIN arc_energo."Расход" r
+                       ON r."КодПозиции" = ss."КодПозиции"
+                      AND r."Счет"       = %s
+                      AND r."Кому"::text = 'Клиенту по cчету'  -- [sic] латинская 'c' как в функции
+                      AND r."Отгружено"  > 0
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества" = r."КодКоличества"
+                  JOIN arc_energo."Приход" p
+                       ON p."КодПрихода" = wh."КодПрихода"
+                  JOIN invoice i
+                       ON i.order_id = p.order_id
+                      AND i.gtd IS NOT NULL
+                  JOIN invoice_item it
+                       ON it.inv_id = i.id
+                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE sp."№ счета" = %s
+                 GROUP BY sp."КодПозиции", i.gtd
+            """
+            rows = self.pg.fetch_all(
+                sql_kiz_split, (parent_bill, parent_bill, bill_no)
+            )
+
+        elif str(bill_no).startswith('48'):
+            # ---------- TRANSFER (48*) ----------
+            # Расход лежит на client_bill(ах); связь с текущим счётом — через
+            # transfer_bill.transit_bill. Позиции transfer-счёта сопоставляем
+            # с Расходом по КодСодержания (как в прежнем sql_items_transfer_bill).
+            sql_kiz_transfer = """
+                SELECT bc."КодПозиции"                   AS kp,
+                       i.gtd,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" bc
+                  JOIN arc_energo."Расход" r
+                       ON r."Счет" IN (SELECT tb.client_bill
+                                         FROM arc_energo.transfer_bill tb
+                                        WHERE tb.transit_bill = %s)
+                      AND r."Отгружено" > 0
+                      AND r."Кому" <> 'Перетусовка'
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества" = r."КодКоличества"
+                      AND wh."КодСодержания" = bc."КодСодержания"
+                  JOIN arc_energo."Приход" p
+                       ON p."КодПрихода" = wh."КодПрихода"
+                  JOIN invoice i
+                       ON i.order_id = p.order_id
+                      AND i.gtd IS NOT NULL
+                  JOIN invoice_item it
+                       ON it.inv_id = i.id
+                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE bc."№ счета" = %s
+                 GROUP BY bc."КодПозиции", i.gtd
+            """
+            rows = self.pg.fetch_all(
+                sql_kiz_transfer, (bill_no, bill_no)
+            )
+
+        else:
+            # ---------- NORMAL ----------
+            sql_kiz_normal = """
+                SELECT bc."КодПозиции"                   AS kp,
+                       i.gtd,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" bc
+                  JOIN arc_energo."Расход" r
+                       ON r."Счет" = bc."№ счета"
+                      AND r."КодПозиции" = bc."КодПозиции"
+                      AND r."Отгружено" > 0
+                      AND r."Кому" <> 'Перетусовка'
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества" = r."КодКоличества"
+                      AND wh."КодСодержания" = bc."КодСодержания"
+                  JOIN arc_energo."Приход" p
+                       ON p."КодПрихода" = wh."КодПрихода"
+                  JOIN invoice i
+                       ON i.order_id = p.order_id
+                      AND i.gtd IS NOT NULL
+                  JOIN invoice_item it
+                       ON it.inv_id = i.id
+                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE bc."№ счета" = %s
+                 GROUP BY bc."КодПозиции", i.gtd
+            """
+            rows = self.pg.fetch_all(sql_kiz_normal, (bill_no,))
+
+        kiz_by_kp_gtd: Dict[Tuple[int, Optional[str]], List[str]] = {}
+        kiz_by_kp: Dict[int, List[str]] = {}
+        for row in rows:
+            kp = row["kp"]
+            gtd = row.get("gtd")
+            raw = row.get("kiz") or ""
+            kiz_list = [x for x in raw.split("^") if x]
+            if not kiz_list:
+                continue
+            kiz_by_kp_gtd[(kp, gtd)] = kiz_list
+            existing = kiz_by_kp.setdefault(kp, [])
+            for k in kiz_list:
+                if k not in existing:
+                    existing.append(k)
+
+        logger.info(
+            "KIZ map: %d пар (kp,gtd), %d ключей kp (bill=%s)",
+            len(kiz_by_kp_gtd), len(kiz_by_kp), bill_no,
+        )
+        return kiz_by_kp_gtd, kiz_by_kp
+
     # ------------------------------------------------------------------
     # Основной метод: извлечение из БД
     # ------------------------------------------------------------------
