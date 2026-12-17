@@ -1267,6 +1267,163 @@ class DataExtractor:
         )
 
         # ------------------------------------------------------------------
+        # 5.1 Грузополучатель (gp) — разрешение адреса
+        # ------------------------------------------------------------------
+        # gp приходит свободным текстом (с возможным названием юрлица и
+        # нестандартными сокращениями). Разрешаем через DaData suggest/address,
+        # кэшируем по query_hash в ext.gp_address_cache.
+        # Правила (согласованы):
+        #   • DaData вернула предложения, но лучшее сходство < 80 → ошибка.
+        #   • DaData не вернула ни одного предложения → placeholder-АдрРФ.
+        #   • gp пусто → fallback на адрес покупателя (см. upd_generator).
+        #   • org-префикс gp не извлечён → считаем «то же юрлицо».
+        consignee_address: Optional[AddressRF] = None
+        consignee_is_same_legal_entity: bool = True
+
+        # Достаём строку gp (может быть str или dict)
+        gp_raw = buyer_j.get("gp")
+        if gp_raw is None:
+            consignee_data = j.get("consignee") or {}
+            if isinstance(consignee_data, dict):
+                gp_raw = (
+                    consignee_data.get("address")
+                    or consignee_data.get("value")
+                    or consignee_data.get("unrestricted_value")
+                )
+
+        gp_text: Optional[str] = None
+        if isinstance(gp_raw, str):
+            gp_text = gp_raw.strip() or None
+        elif isinstance(gp_raw, dict):
+            gp_text = (
+                gp_raw.get("address")
+                or gp_raw.get("value")
+                or gp_raw.get("unrestricted_value")
+                or ""
+            ).strip() or None
+        elif gp_raw is not None:
+            logger.warning(
+                "gp: неожиданный тип %s, значение=%r",
+                type(gp_raw).__name__, gp_raw,
+            )
+
+        logger.debug("gp: raw=%r text=%r", gp_raw, gp_text)
+
+        if gp_text:
+            logger.info("gp: разрешение адреса: %r", gp_text[:120])
+            try:
+                api_key = suggest_party.load_api_key()
+            except (FileNotFoundError, KeyError) as exc:
+                logger.error("gp: API-ключ DaData не загружен: %s", exc)
+                api_key = None
+
+            if api_key:
+                try:
+                    db_config = save_address.DBConfig.from_ini()
+                except Exception as exc:
+                    logger.exception("gp: ошибка чтения DBConfig: %s", exc)
+                    db_config = None
+
+                if db_config is not None:
+                    try:
+                        gp_result = save_address.resolve_gp_address(
+                            raw_gp=gp_text,
+                            db_config=db_config,
+                            api_key=api_key,
+                            threshold=save_address.GP_SIMILARITY_THRESHOLD,
+                        )
+                        status = gp_result["status"]
+                        sim = gp_result["similarity"]
+                        prefix = gp_result["extracted_prefix"]
+                        logger.info(
+                            "gp: status=%s sim=%.1f prefix=%r",
+                            status, sim, prefix,
+                        )
+
+                        if status in ("ok", "cached") and gp_result["address_rf"]:
+                            consignee_address = AddressRF(
+                                **gp_result["address_rf"]
+                            )
+                            logger.info(
+                                "gp: адрес разрешён → region=%s %s",
+                                consignee_address.region_code,
+                                consignee_address.region_name,
+                            )
+
+                            # Эвристика: то же юрлицо?
+                            if prefix and buyer.name:
+                                from rapidfuzz import fuzz as _rf
+                                le_score = _rf.token_set_ratio(
+                                    prefix.lower(), buyer.name.lower(),
+                                )
+                                logger.debug(
+                                    "gp: legal_entity check "
+                                    "prefix=%r vs buyer.name=%r → %.1f",
+                                    prefix, buyer.name, le_score,
+                                )
+                                if le_score < save_address.GP_LEGAL_ENTITY_THRESHOLD:
+                                    consignee_is_same_legal_entity = False
+                                    logger.warning(
+                                        "gp: грузополучатель, похоже, ДРУГОЕ "
+                                        "юрлицо (prefix=%r, buyer=%r, score=%.1f)",
+                                        prefix, buyer.name, le_score,
+                                    )
+
+                        elif status == "low_similarity":
+                            # Согласовано: sim < 80 → ошибка генерации
+                            raise ValueError(
+                                f"Не удалось надёжно разобрать адрес "
+                                f"грузополучателя (gp={gp_text!r}): "
+                                f"лучшее сходство {sim:.1f} < "
+                                f"{save_address.GP_SIMILARITY_THRESHOLD}. "
+                                f"Проверьте корректность поля gp."
+                            )
+
+                        elif status == "no_suggestions":
+                            # Согласовано: placeholder-АдрРФ
+                            logger.warning(
+                                "gp: DaData не вернула предложений — "
+                                "используем placeholder-АдрРФ "
+                                "(region_code='77', region_name='не определён')"
+                            )
+                            consignee_address = AddressRF(
+                                region_code="77",
+                                region_name="не определён",
+                            )
+
+                        else:
+                            logger.warning(
+                                "gp: неожиданный status=%s — placeholder",
+                                status,
+                            )
+                            consignee_address = AddressRF(
+                                region_code="77",
+                                region_name="не определён",
+                            )
+
+                    except ValueError:
+                        raise                        # low_similarity
+                    except Exception as exc:
+                        logger.exception("gp: ошибка разрешения: %s", exc)
+                        consignee_address = AddressRF(
+                            region_code="77",
+                            region_name="не определён",
+                        )
+                else:
+                    consignee_address = AddressRF(
+                        region_code="77",
+                        region_name="не определён",
+                    )
+            else:
+                consignee_address = AddressRF(
+                    region_code="77",
+                    region_name="не определён",
+                )
+        else:
+            logger.info("gp: поле отсутствует/пустое — "
+                        "используем адрес покупателя")
+
+        # ------------------------------------------------------------------
         # 6. Банк продавца
         # ------------------------------------------------------------------
         bank = build_model(
@@ -1638,6 +1795,7 @@ class DataExtractor:
             dok_podtverzh_number=dok_podtverzh_number,
             dok_podtverzh_date=dok_podtverzh_date,
             sopr_docs=sopr_docs,
+            consignee_address=consignee_address,
         )
         return bill_data
 
