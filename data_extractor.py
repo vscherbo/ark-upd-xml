@@ -755,6 +755,259 @@ class DataExtractor:
             extra_info=_compose_extra_info(row),
         )
 
+    def _build_kiz_map(
+        self, bill_no: int, parent_bill: Optional[int]
+    ) -> Tuple[
+        Dict[Any, List[str]],                       # primary_map: key → [kiz]
+        Dict[Tuple[Any, Optional[str]], List[str]],  # refinement_map: (key, gtd) → [kiz]
+        str,                                        # refine_kind: 'kp' | 'ks'
+    ]:
+        """
+        Собирает КИЗ из arc_energo.entering_marked, привязанные к позициям счёта,
+        через цепочку:
+            Расход.КодОтгрузки → entering_marked.mark
+            Расход.КодКоличества → Количество.КодКоличества
+            Количество.КодПрихода → Приход.КодПрихода
+            Приход.order_id → invoice.order_id → invoice.gtd
+            invoice.id → invoice_item.inv_id, invoice_item.ks = Приход.КодСодержания
+
+        Возвращает два словаря:
+            kiz_by_kp_gtd : {(kp, gtd): [kiz, ...]}   — точное сопоставление
+            kiz_by_kp     : {kp: [kiz, ...]}          — объединение по всем gtd (fallback)
+
+        ВАЖНО про kp:
+          • Для split-счетов (66*) items_func возвращает kp = КодПозР = sp."КодПозиции"
+            (КодПозиции ДОЧЕРНЕГО счёта). А Расход лежит на РОДИТЕЛЬСКОМ счёте
+            (parent_bill). Поэтому здесь делаем переход
+                sp."КодПозиции" → ss."КодПозиции" → Расход."КодПозиции"
+            через тот же join, что и в rep.get_bill_list_split_name_gtd
+            (COALESCE(sp.КодСодержания,0)=COALESCE(ss.КодСодержания,0) OR
+             sp.Наименование=ss.Наименование).
+          • Для обычных счетов (и 48*) items_func возвращает kp = КодПозиции того же
+            счёта, что и Расход — прямой join.
+
+        ОГРАНИЧЕНИЕ (осознанное упрощение):
+          В функции rep.get_bill_list_split_name_gtd при матчинге invoice_item
+          есть фильтр `(it.dt_end IS NULL OR dt_end > rs.Накладная)`. Здесь он
+          НЕ воспроизводится: КИЗ — это физический атрибут отгрузки, он не
+          зависит от срока действия записи invoice_item. Если одна позиция
+          счёта могла черпаться из двух invoice_item с разным dt_end — теоретически
+          можно получить лишние КИЗ; на практике это редкий кейс, и его
+          неоднозначность будет видна по логу (warning о fallback).
+
+
+        Два уровня lookup:
+
+          primary_map     — КИЗ по «стабильному» ключу (kp для split/normal,
+                            ks для transfer), без привязки к gtd.
+                            Источник: Расход → entering_marked.
+                            Работает ВСЕГДА, в т.ч. для позиций без ГТД
+                            (dt_num=NULL / "-").
+
+          refinement_map  — КИЗ по (key, gtd). Источник: Расход → Количество →
+                            Приход → invoice → invoice_item (уточнение gtd).
+                            Строится ВО ВСЕХ ТРЁХ режимах (split/normal/transfer),
+                            т.к. разбиение одного ks на несколько gtd возможно
+                            не только в split_name_gtd, но и в name_gtd
+                            (соответственно — и для transfer).
+
+          refine_kind     — по какому ключу строится refinement:
+                            'kp' — split (66*) и normal;
+                            'ks' — transfer (48*), т.к. kp у transit-счёта
+                                   и у client_bill разный.
+
+        ВАЖНО про gtd:
+          refinement строится БЕЗ фильтра dt_end (в отличие от
+          get_bill_list_split_name_gtd). Это даёт надмножество ключей:
+          любой gtd, который вернёт функция, в карте присутствует.
+          «Лишние» ключи просто не будут запрошены при lookup.
+        """
+        primary_map: Dict[Any, List[str]] = {}
+        refinement_map: Dict[Tuple[Any, Optional[str]], List[str]] = {}
+
+        def _add(m, key, raw):
+            kiz_list = [x for x in (raw or '').split('^') if x]
+            if kiz_list:
+                m[key] = kiz_list
+
+        # ------------------------------------------------------------------
+        # SPLIT (66*): key = kp = sp."КодПозиции" (дочерний)
+        # ------------------------------------------------------------------
+        if parent_bill is not None:
+            refine_kind = 'kp'
+
+            sql_primary = """
+                SELECT sp."КодПозиции"                   AS key,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" sp
+                  JOIN arc_energo."Содержание счета" ss
+                       ON (COALESCE(sp."КодСодержания", 0) = COALESCE(ss."КодСодержания", 0)
+                           OR sp."Наименование" = ss."Наименование")
+                      AND ss."№ счета" = %s
+                  JOIN arc_energo."Расход" r
+                       ON r."КодПозиции" = ss."КодПозиции"
+                      AND r."Счет"       = %s
+                      AND r."Кому"::text = 'Клиенту по cчету'
+                      AND r."Отгружено"  > 0
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE sp."№ счета" = %s
+                 GROUP BY sp."КодПозиции"
+            """
+            for row in self.pg.fetch_all(
+                sql_primary, (parent_bill, parent_bill, bill_no)
+            ):
+                _add(primary_map, row['key'], row['kiz'])
+
+            sql_refine = """
+                SELECT sp."КодПозиции"                   AS key,
+                       i.gtd,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" sp
+                  JOIN arc_energo."Содержание счета" ss
+                       ON (COALESCE(sp."КодСодержания", 0) = COALESCE(ss."КодСодержания", 0)
+                           OR sp."Наименование" = ss."Наименование")
+                      AND ss."№ счета" = %s
+                  JOIN arc_energo."Расход" r
+                       ON r."КодПозиции" = ss."КодПозиции"
+                      AND r."Счет"       = %s
+                      AND r."Кому"::text = 'Клиенту по cчету'
+                      AND r."Отгружено"  > 0
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества" = r."КодКоличества"
+                  JOIN arc_energo."Приход" p
+                       ON p."КодПрихода" = wh."КодПрихода"
+                  JOIN invoice i
+                       ON i.order_id = p.order_id
+                      AND i.gtd IS NOT NULL
+                  JOIN invoice_item it
+                       ON it.inv_id = i.id
+                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE sp."№ счета" = %s
+                 GROUP BY sp."КодПозиции", i.gtd
+            """
+            for row in self.pg.fetch_all(
+                sql_refine, (parent_bill, parent_bill, bill_no)
+            ):
+                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
+
+        # ------------------------------------------------------------------
+        # TRANSFER (48*): key = ks = bc."КодСодержания"
+        # ------------------------------------------------------------------
+        elif str(bill_no).startswith('48'):
+            refine_kind = 'ks'
+
+            sql_primary = """
+                SELECT bc."КодСодержания"                  AS key,
+                       string_agg(DISTINCT em.mark, '^')   AS kiz
+                  FROM arc_energo."Содержание счета" bc
+                  JOIN arc_energo."Расход" r
+                       ON r."Счет" IN (SELECT tb.client_bill
+                                         FROM arc_energo.transfer_bill tb
+                                        WHERE tb.transit_bill = %s)
+                      AND r."Отгружено" > 0
+                      AND r."Кому" <> 'Перетусовка'
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества"  = r."КодКоличества"
+                      AND wh."КодСодержания" = bc."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE bc."№ счета" = %s
+                 GROUP BY bc."КодСодержания"
+            """
+            for row in self.pg.fetch_all(sql_primary, (bill_no, bill_no)):
+                _add(primary_map, row['key'], row['kiz'])
+
+            sql_refine = """
+                SELECT bc."КодСодержания"                  AS key,
+                       i.gtd,
+                       string_agg(DISTINCT em.mark, '^')   AS kiz
+                  FROM arc_energo."Содержание счета" bc
+                  JOIN arc_energo."Расход" r
+                       ON r."Счет" IN (SELECT tb.client_bill
+                                         FROM arc_energo.transfer_bill tb
+                                        WHERE tb.transit_bill = %s)
+                      AND r."Отгружено" > 0
+                      AND r."Кому" <> 'Перетусовка'
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества"  = r."КодКоличества"
+                      AND wh."КодСодержания" = bc."КодСодержания"
+                  JOIN arc_energo."Приход" p
+                       ON p."КодПрихода" = wh."КодПрихода"
+                  JOIN invoice i
+                       ON i.order_id = p.order_id
+                      AND i.gtd IS NOT NULL
+                  JOIN invoice_item it
+                       ON it.inv_id = i.id
+                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE bc."№ счета" = %s
+                 GROUP BY bc."КодСодержания", i.gtd
+            """
+            for row in self.pg.fetch_all(sql_refine, (bill_no, bill_no)):
+                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
+
+        # ------------------------------------------------------------------
+        # NORMAL: key = kp = bc."КодПозиции"
+        # ------------------------------------------------------------------
+        else:
+            refine_kind = 'kp'
+
+            sql_primary = """
+                SELECT bc."КодПозиции"                   AS key,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" bc
+                  JOIN arc_energo."Расход" r
+                       ON r."Счет" = bc."№ счета"
+                      AND r."КодПозиции" = bc."КодПозиции"
+                      AND r."Отгружено" > 0
+                      AND r."Кому" <> 'Перетусовка'
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE bc."№ счета" = %s
+                 GROUP BY bc."КодПозиции"
+            """
+            for row in self.pg.fetch_all(sql_primary, (bill_no,)):
+                _add(primary_map, row['key'], row['kiz'])
+
+            sql_refine = """
+                SELECT bc."КодПозиции"                   AS key,
+                       i.gtd,
+                       string_agg(DISTINCT em.mark, '^') AS kiz
+                  FROM arc_energo."Содержание счета" bc
+                  JOIN arc_energo."Расход" r
+                       ON r."Счет" = bc."№ счета"
+                      AND r."КодПозиции" = bc."КодПозиции"
+                      AND r."Отгружено" > 0
+                      AND r."Кому" <> 'Перетусовка'
+                  JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества" = r."КодКоличества"
+                      AND wh."КодСодержания" = bc."КодСодержания"
+                  JOIN arc_energo."Приход" p
+                       ON p."КодПрихода" = wh."КодПрихода"
+                  JOIN invoice i
+                       ON i.order_id = p.order_id
+                      AND i.gtd IS NOT NULL
+                  JOIN invoice_item it
+                       ON it.inv_id = i.id
+                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN arc_energo."entering_marked" em
+                       ON em."КодОтгрузки" = r."КодОтгрузки"
+                 WHERE bc."№ счета" = %s
+                 GROUP BY bc."КодПозиции", i.gtd
+            """
+            for row in self.pg.fetch_all(sql_refine, (bill_no,)):
+                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
+
+        logger.info(
+            "KIZ map (bill=%s, kind=%s): primary=%d, refinement=%d",
+            bill_no, refine_kind, len(primary_map), len(refinement_map),
+        )
+        return primary_map, refinement_map, refine_kind
+
     # ------------------------------------------------------------------
     # Основной метод: извлечение из БД
     # ------------------------------------------------------------------
@@ -784,203 +1037,70 @@ class DataExtractor:
         logger.debug("consignee=%s", consignee)
 
         # ------------------------------------------------------------------
-        # 2. Позиции счёта — отдельным запросом
+        # 2. Позиции счёта: ЕДИНЫЙ ИСТОЧНИК — rep.get_bill_list_gtd
         # ------------------------------------------------------------------
-        sql_items_split_bill = """
-            WITH bill AS (                              -- :bill_no используется ровно один раз
-                SELECT "№ счета" AS bill_no,
-                       "предок" AS parent_bill
-                FROM arc_energo."Счета"
-                WHERE "№ счета" = %s -- :bill_no
-            ),
-            main_positions AS (                         -- позиции основного счёта
-                SELECT ss."КодПозиции",
-                       ss."КодСодержания",
-                       ss."ЦенаНДС",
-                       ss."№ счета" AS parent_bill_no
-                FROM arc_energo."Содержание счета" ss
-                WHERE ss."№ счета" = (SELECT parent_bill FROM bill)
-            ),
-            date_range AS (                             -- временной диапазон отгрузок
-                SELECT min(dt)  AS dt1,
-                       max(dt)  AS dt2,
-                       Count(1) AS cnt
-                FROM (
-                    SELECT "Накладная" AS dt
-                    FROM arc_energo."Счета" b
-                    WHERE b."Накладная" IS NOT NULL
-                      AND b."предок" = (SELECT parent_bill FROM bill)
-                    ORDER BY COALESCE(b."Накладная", b."Дата счета") DESC
-                    LIMIT 2
-                ) t0
-            ),
-            shipments AS (                              -- т. Расход с учётом диапазона
-                SELECT rx."КодОтгрузки",
-                       rx."Отгружено",
-                       rx."КодПозиции"
-                FROM date_range dtq
-                CROSS JOIN arc_energo."Расход" rx
-                WHERE dtq.cnt = 1
-                   -- OR date_trunc('day', rx."Дата") BETWEEN dtq.dt1 AND dtq.dt2
-                   OR (date_trunc('day', rx."Дата") > dtq.dt1
-                       AND date_trunc('day', rx."Дата") <= dtq.dt2)
-            ),
-            grouped AS (                                -- агрегируем по позиции
-                SELECT
-                    so.parent_bill_no,
-                    bc."КодСодержания"                            AS ks,
-                    so."КодПозиции"                               AS kp,
-                    bc."Наименование"                             AS item_name,
-                    COALESCE(Sum(r."Отгружено"), bc."Кол-во")     AS quantity,
-                    array_agg(DISTINCT r."КодОтгрузки")
-                        FILTER (WHERE r."КодОтгрузки" IS NOT NULL) AS shipment_ids
-                FROM arc_energo."Содержание счета" bc
-                LEFT JOIN main_positions so
-                       ON bc."КодСодержания" = so."КодСодержания"
-                      AND bc."ЦенаНДС"       = so."ЦенаНДС"
-                LEFT JOIN shipments r
-                       ON so."КодПозиции" = r."КодПозиции"
-                WHERE bc."№ счета" = (SELECT bill_no FROM bill) -- :bill_no
-                GROUP BY so.parent_bill_no,
-                         bc."КодСодержания",
-                         so."КодПозиции",
-                         bc."Наименование",
-                         bc."Кол-во",
-                         bc."ПозицияСчета"
-            )
-            SELECT
-            ROW_NUMBER() OVER (ORDER BY g.kp ASC) AS row_num,
-            --bc.*,
-                g.ks,
-                g.kp,
-                g.item_name,
-                g.quantity,
-                /**/
-                COALESCE(bc."КодОКЕИ"::text,
-                    CASE
-                        WHEN bc."Ед Изм" LIKE 'шт%%' THEN '796'
-                        WHEN bc."Ед Изм" = 'м'     THEN '6'
-                        ELSE NULL
-                    END
-                ) AS mes_code,
-                bc."Ед Изм" AS mes_unit,
-                bc."ЦенаНДС"        AS price_with_vat,
-                /**/
-                (SELECT string_agg(em.mark, '^')          -- kiz вычисляется в самом конце
-                 FROM arc_energo.entering_marked em
-                 WHERE em."КодОтгрузки" = ANY (g.shipment_ids)) AS kiz
-            FROM grouped g
-            JOIN arc_energo."Содержание счета" bc ON bc."№ счета" = g.parent_bill_no
-                                                  AND g.kp = bc."КодПозиции"
-            ORDER BY g.kp;
-            """
+        # Раньше здесь выполнялись три тяжёлых SQL-запроса (sql_items_bill,
+        # sql_items_split_bill, sql_items_transfer_bill) и потом результат
+        # «подклеивался» к выдаче rep.get_bill_list_gtd через словарь kp→row.
+        # Это теряло строки при разбиении по ГТД (одна kp — несколько gtd) и
+        # разъезжалось по полям (name, quantity, price).
+        #
+        # Теперь основа items — только items_func; КИЗ добавляются отдельным
+        # запросом (_build_kiz_map) с сопоставлением по (kp, gtd).
 
-        sql_items_bill = """
-            SELECT ROW_NUMBER() OVER (ORDER BY bc."КодПозиции" ASC) AS row_num,
-                   bc."КодСодержания" AS ks,
-                   bc."КодПозиции" AS kp,
-                   bc."Наименование"   AS item_name,
-                   -- r."Отгружено"       AS quantity,
-                   COALESCE(r."Отгружено", bc."Кол-во") AS quantity,
-                   -- bc."КодОКЕИ"::text  AS mes_code,
-                   COALESCE(bc."КодОКЕИ"::text,
-                       CASE
-                           WHEN bc."Ед Изм" LIKE 'шт%%' THEN '796'
-                           WHEN bc."Ед Изм" = 'м'     THEN '6'
-                           ELSE NULL
-                       END
-                   ) AS mes_code,
-                   bc."Ед Изм"         AS mes_unit,
-                   bc."ЦенаНДС"        AS price_with_vat,
-                   (SELECT string_agg(mark, '^')
-                      FROM arc_energo.entering_marked em
-                     WHERE em."КодОтгрузки" = r."КодОтгрузки") AS kiz
-            FROM arc_energo."Содержание счета" bc
-            LEFT JOIN arc_energo."Расход" r
-                   ON r."Счет" = bc."№ счета" AND bc."КодПозиции" = r."КодПозиции"
-            -- попытки ВЩ:
-                    AND r."Отгружено" > 0 AND r."Кому" <> 'Перетусовка'
-            -- ВН пустой результат для разбитых:
-            JOIN arc_energo."Количество" wh ON r."КодКоличества"=wh."КодКоличества"
-                                            AND bc."КодСодержания"=wh."КодСодержания"
-            WHERE bc."№ счета" = %s
-            ORDER BY bc."КодПозиции"
-            """
-
-        sql_items_transfer_bill = """
-        WITH kiz_by_ks AS (
-            SELECT wh2."КодСодержания"               AS ks,
-                   string_agg(DISTINCT em.mark, '^') AS kiz
-              FROM arc_energo.entering_marked em
-              JOIN arc_energo."Расход"      r2  ON r2."КодОтгрузки"   = em."КодОтгрузки"
-              JOIN arc_energo."Количество"  wh2 ON wh2."КодКоличества" = r2."КодКоличества"
-             WHERE r2."Счет" IN (SELECT tb.client_bill
-                                   FROM arc_energo.transfer_bill tb
-                                  WHERE tb.transit_bill = %s)
-               AND r2."Отгружено" > 0
-               AND r2."Кому" <> 'Перетусовка'
-             GROUP BY wh2."КодСодержания"
-        )
-        SELECT ROW_NUMBER() OVER (ORDER BY bc."КодПозиции" ASC) AS row_num,
-               bc."КодСодержания"            AS ks,
-               bc."КодПозиции"               AS kp,
-               bc."Наименование"             AS item_name,
-               COALESCE(r."Отгружено", bc."Кол-во") AS quantity,
-               COALESCE(bc."КодОКЕИ"::text,
-                   CASE
-                       WHEN bc."Ед Изм" LIKE 'шт%%' THEN '796'
-                       WHEN bc."Ед Изм" = 'м'       THEN '6'
-                       ELSE NULL
-                   END)                      AS mes_code,
-               bc."Ед Изм"                   AS mes_unit,
-               bc."ЦенаНДС"                  AS price_with_vat,
-               kbk.kiz
-          FROM arc_energo."Содержание счета" bc
-          LEFT JOIN kiz_by_ks kbk
-                 ON kbk.ks = bc."КодСодержания"
-          LEFT JOIN arc_energo."Расход" r
-                 ON bc."КодПозиции" = r."КодПозиции"
-                AND r."Счет" IN (SELECT tb.client_bill
-                                   FROM arc_energo.transfer_bill tb
-                                  WHERE tb.transit_bill = %s)
-                AND r."Отгружено" > 0
-                AND r."Кому" <> 'Перетусовка'
-                /**
-          JOIN arc_energo."Количество" wh
-                 ON wh."КодКоличества"  = r."КодКоличества"
-                AND wh."КодСодержания" = bc."КодСодержания"
-                **/
-         WHERE bc."№ счета" = %s
-         ORDER BY bc."КодПозиции"
-        """
+        parent_bill: Optional[int] = None
 
         if str(bill_no).startswith('66'):
             logger.info("SPLITTED bill=%s", bill_no)
-            items_raw = self.pg.fetch_all(sql_items_split_bill, (bill_no,),)
-            # logger.info('items_raw[0]=%s', items_raw[0])
             parent_raw = self.pg.fetch_all(
-                """ SELECT "предок" AS parent_bill
-                    FROM arc_energo."Счета"
-                    WHERE "№ счета" = %s""", (bill_no,),)
-            arg_bill_no = parent_raw[0]['parent_bill']
+                """SELECT "предок" AS parent_bill
+                     FROM arc_energo."Счета"
+                    WHERE "№ счета" = %s""",
+                (bill_no,),
+            )
+            parent_bill = parent_raw[0]['parent_bill']
+            # ------------------------------------------------------------------
+            # ИСПРАВЛЕНО (было: arg_bill_no = parent_bill).
+            #
+            # rep.get_bill_list_gtd внутри проверяет:
+            #     PERFORM FROM Счета WHERE "№ счета" <> предок AND "№ счета" = bill_no;
+            # т.е. "является ли переданный счёт дочерним?" — и, если да,
+            # вызывает split-ветку (rep.get_bill_list_split_name_gtd).
+            # У родительского счёта предок = он сам, поэтому передача parent_bill
+            # давала ЛОЖЬ в этой проверке и уводила в get_bill_list_name_gtd
+            # (не-split ветка) — что для дочернего счёта НЕВЕРНО.
+            #
+            # Теперь передаём bill_no (дочерний).
+            # TODO: протестировать на реальном 66*-счёте, сравнить выдачу
+            #       rep.get_bill_list_gtd(bill_no) и rep.get_bill_list_split_name_gtd(bill_no)
+            #       (ожидается совпадение множества строк).
+            # ------------------------------------------------------------------
+            arg_bill_no = bill_no
         elif str(bill_no).startswith('48'):
             logger.info("TRANSFER bill=%s", bill_no)
-            items_raw = self.pg.fetch_all(sql_items_transfer_bill, (bill_no, bill_no, bill_no),)
             arg_bill_no = bill_no
         else:
             logger.info("normal bill=%s", bill_no)
-            items_raw = self.pg.fetch_all(sql_items_bill, (bill_no,),)
-            # logger.info('items_raw[0]=%s', items_raw[0])
             arg_bill_no = bill_no
-        logger.info("Найдено %d позиций", len(items_raw))
 
         logger.info("arg_bill_no=%s", arg_bill_no)
         items_func = self.pg.callproc('rep.get_bill_list_gtd', (arg_bill_no,))
-        # items_func = self.pg.callproc('rep.get_bill_list_gtd', (bill_no,))
         if not items_func:
             raise ValueError(
-                f'Не удалось получить items_func для bill_no={bill_no}')
+                f'Не удалось получить items_func для bill_no={bill_no}'
+            )
         logger.info("Найдено функцией %d позиций", len(items_func))
+
+        # ------------------------------------------------------------------
+        # 2.1. КИЗ: отдельный запрос с сопоставлением по (kp, gtd)
+        # ------------------------------------------------------------------
+        # ОГРАНИЧЕНИЕ: если в items_func одна и та же kp встречается несколько
+        # раз с разными gtd (split по ГТД), каждому (kp, gtd) сопоставляется
+        # свой набор КИЗ. Если точного совпадения нет — fallback на kp-only
+        # (с предупреждением в лог).
+        primary_map, refinement_map, refine_kind = self._build_kiz_map(
+            bill_no, parent_bill
+        )
 
         # ------------------------------------------------------------------
         # 3. Адреса
@@ -1268,73 +1388,120 @@ class DataExtractor:
                 signers.append(accountant_signer)
 
         # ------------------------------------------------------------------
-        # 9. Позиции счёта
+        # 9. Позиции счёта — итерация по items_func
         # ------------------------------------------------------------------
+        # Ключ строки УПД — позиция + ГТД. items_func возвращает по одной
+        # строке на каждую пару (позиция, ГТД); если ГТД для позиции не
+        # известен — одна строка с gtd=NULL.
+        #
+        # КИЗ привязаны к отгрузке (Расход.КодОтгрузки → entering_marked),
+        # а не к ГТД. У refinement-карты ключ (key, gtd) — точное
+        # сопоставление по ГТД (если функция разбила позицию на несколько
+        # ГТД). Если refinement промахнулся — fallback на primary по одному
+        # key, который содержит объединение КИЗ по всем ГТД этой позиции.
+        # refine_kind: 'kp' для split (66*) и normal; 'ks' для transfer (48*).
         try:
             vat_rate_num = float(vat_rate_str.replace("%", "")) / 100.0
         except ValueError:
             vat_rate_num = 0.22
 
-        # debug only
-        logger.info("Before kp_to_ks_name items_func has %d ", len(items_func))
-        for item in items_func:
-            if "kp" in item and "ks_name" in item:
-                logger.info('items_func, item[]: kp=%s, ks_name=%s', item["kp"], item["ks_name"])
-            else:
-                logger.warning('BAD items_func item=%s', item)
-                # logger.warning('item=%s', item)
-
-        # Предварительно создаём словарь: kp -> ks_name
-        kp_to_ks_name = {item["kp"]: item
-                         for item in items_func if "kp" in item and "ks_name" in item}
-
         items: List[BillItem] = []
-        for row in items_raw:
-            price_with_vat = float(row["price_with_vat"]) if row["price_with_vat"] else 0.0
+        for idx, item in enumerate(items_func, start=1):
+            kp = item.get("kp")
+            gtd = item.get("gtd")
+            ks = item.get("ks")
+
+            # --- КИЗ: refinement по (key, gtd), fallback — primary ---
+            #
+            # key зависит от режима:
+            #   split (66*) и normal — kp (КодПозиции из items_func;
+            #                           для split это КодПозиции дочернего)
+            #   transfer (48*)        — ks (КодСодержания), т.к. kp у transit
+            #                           и у client_bill разные
+            #
+            # refinement_map.get((key, gtd)) возвращает None при отсутствии
+            # записи (мы не кладём пустые списки в _add). Используем `is None`
+            # как признак "ключ не найден" (семантически точнее, чем `not`).
+            key = kp if refine_kind == 'kp' else ks
+            kiz_list = refinement_map.get((key, gtd))
+            if kiz_list is None:
+                kiz_list = primary_map.get(key, [])
+                # Диагностика: refinement-ключ не нашёлся, но primary дал КИЗ,
+                # и при этом у items_func есть gtd — это может означать, что
+                # get_bill_list_*_gtd и refinement-цепочка (Приход → invoice →
+                # invoice_item) разошлись по источнику gtd. Логируем WARNING,
+                # чтобы отследить на тестах.
+                if gtd and kiz_list:
+                    logger.warning(
+                        "KIZ: refinement промах (key=%s, gtd=%r), взят primary "
+                        "(%d шт.), bill=%s",
+                        key, gtd, len(kiz_list), bill_no,
+                    )
+
+            # --- Цена ---
+            # items_func.price = ЦенаНДС (с НДС) — то же, что было price_with_vat
+            price_with_vat = float(item.get("price") or 0)
             price_without_vat = (
-                price_with_vat / (1 + vat_rate_num) if vat_rate_num != 0 else price_with_vat
+                price_with_vat / (1 + vat_rate_num)
+                if vat_rate_num != 0 else price_with_vat
             )
-            quantity = float(row["quantity"]) if row["quantity"] else 0.0
+
+            # --- Количество ---
+            # items_func.shp — отгружено с cap/fallback (см. функцию);
+            # items_func.qnt — Кол-во из содержания счёта.
+            # Для УПД берём shp (что фактически отгружено); при NULL — qnt.
+            qty_raw = item.get("shp")
+            if qty_raw is None:
+                qty_raw = item.get("qnt") or 0
+            quantity = float(qty_raw)
+
             total_without_vat = price_without_vat * quantity
             total_with_vat = total_without_vat * (1 + vat_rate_num)
             vat_amount = total_with_vat - total_without_vat
 
-            kiz_list: List[str] = []
-            if row.get("kiz"):
-                kiz_list = [x for x in row["kiz"].split("^") if x]
+            # --- ОКЕИ ---
+            # В функции КодОКЕИ отдаётся как есть (может быть NULL).
+            # Воспроизводим fallback из прежнего sql_items_bill.
+            okei_code = str(item.get("okei") or "").strip()
+            if not okei_code:
+                ed = (item.get("ed") or "").strip()
+                if ed.lower().startswith("шт"):
+                    okei_code = "796"
+                elif ed == "м":
+                    okei_code = "6"
+                else:
+                    okei_code = "796"
 
-            # patch from rep.get_bill_list_gtd
-            # Получаем ks_name, если есть совпадение по kp; иначе оставляем item_name
-            kp_value = row.get("kp")
-            item_func = kp_to_ks_name.get(kp_value)
-            logger.info(f"item_func={item_func}")
-            if item_func:
-                # подмена??? name = item_func.get("ks_name", row.get("item_name", ""))
-                name = row.get("item_name", "")
-            else:
-                logger.error(f"item_func is None, row={row}")
-                logger.error(f"kp_value={kp_value},  item_func is None, row={row}")
+            # --- Наименование ---
+            # items_func.ks_name — «зрелая» логика (включая обёртку для
+            # поставщика 215878 с префиксом/суффиксом, зависящим от даты счёта).
+            # Раньше name брался из bc."Наименование" (item_name) — это теряло
+            # форматирование; теперь используем ks_name.
+            name = item.get("ks_name") or ""
+            if not name:
+                # защита от NULL: в теории функция должна была заполнить
+                # ks_name из rs.Наименование, но подстрахуемся
+                name = (item.get("art1c") or "").strip() or "—"
 
-            logger.info(f"GTD={item_func.get('gtd')}")
             items.append(
                 build_model(
                     BillItem,
-                    context=f"строка {row['row_num']} счёта {bill_no}",
-                    row_num=row["row_num"],
+                    context=f"строка {idx} счёта {bill_no}",
+                    row_num=idx,
                     name=name,
-                    okei_code=str(row.get("mes_code", "796")).zfill(3),
-                    okei_name=row.get("mes_unit", "шт") or "шт",
+                    okei_code=okei_code.zfill(3),
+                    okei_name=item.get("ed") or "шт",
                     quantity=quantity,
                     price_without_vat=round(price_without_vat, 2),
                     total_without_vat=round(total_without_vat, 2),
                     vat_rate=vat_rate_str,
                     vat_amount=round(vat_amount, 2),
                     total_with_vat=round(total_with_vat, 2),
-                    ks=row.get("ks"),
-                    oksm=item_func.get('ОКСМ'),
-                    country_origin=item_func.get('Страна'),
-                    dt_num=item_func.get('gtd'),
-                    kiz_list=kiz_list,
+                    ks=ks,
+                    oksm=item.get("ОКСМ"),
+                    country_origin=item.get("Страна"),
+                    dt_num=gtd,
+                    kiz_list=kiz_list or [],
                 )
             )
 
