@@ -1411,7 +1411,7 @@ class DataExtractor:
         if basis_from_bill:
             basis_doc_name = basis_from_bill
         else:
-            basis_doc_name = ""
+            basis_doc_name = " "
             # basis_doc_name = "Основной договор"
 
         parent_bill = document.get("parent_bill") or bill_no
