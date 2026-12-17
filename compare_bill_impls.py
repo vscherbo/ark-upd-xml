@@ -39,7 +39,7 @@ import sys
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Tuple, Optional
 
 logger = logging.getLogger('compare_bill_impls')
 
@@ -115,6 +115,98 @@ def _tokens(s):
     return set(re.findall(r'\w+', s.lower()))
 
 
+def _kiz_counts_by_ks(items: List[dict]) -> Dict[Any, Tuple[int, float]]:
+    """
+    Агрегаты по ks: (кол-во КИЗ, сумма quantity).
+    Для проверки «на каждый ли экземпляр есть КИЗ».
+    """
+    agg: Dict[Any, Tuple[int, float]] = {}
+    for it in items:
+        ks = it.get('ks')
+        kiz_n = len(it.get('kiz_list') or [])
+        qty = float(it.get('quantity') or 0)
+        k, q = agg.get(ks, (0, 0.0))
+        agg[ks] = (k + kiz_n, q + qty)
+    return agg
+
+
+def _kiz_vs_qty_ok(kiz_n: int, qty: float) -> Optional[bool]:
+    """
+    True  — КИЗ есть, их кол-во точно равно qty;
+    False — КИЗ есть, кол-во не совпадает с qty;
+    None  — КИЗ нет (товар не маркируется — нормально).
+
+    Количества — только целые (дробных не бывает), поэтому сравнение
+    точное. Если qty не целое — это тоже False (аномалия данных).
+    """
+    if kiz_n == 0:
+        return None
+    if not float(qty).is_integer():
+        return False
+    return kiz_n == int(qty)
+
+
+def check_kiz_vs_qty(
+    old_items: List[dict], new_items: List[dict], bill_no: Any = None
+) -> List[str]:
+    """
+    Независимая проверка «кол-во КИЗ == кол-во товара по ks» для каждой
+    версии отдельно. Возвращает список ошибок.
+
+    ЛЮБОЕ несовпадение КИЗ/qty — error, независимо от того, в old оно,
+    в new, или в обеих версиях. Это не регрессия переделки, а ошибка в
+    данных/другом коде; в сообщении помечаем, где именно.
+    """
+    errors: List[str] = []
+    prefix = f'bill={bill_no} ' if bill_no is not None else ''
+
+    old_agg = _kiz_counts_by_ks(old_items)
+    new_agg = _kiz_counts_by_ks(new_items)
+
+    for ks in sorted(
+        set(old_agg) | set(new_agg),
+        key=lambda x: str(x) if x is not None else '',
+    ):
+        o_kiz_n, o_qty = old_agg.get(ks, (0, 0.0))
+        n_kiz_n, n_qty = new_agg.get(ks, (0, 0.0))
+
+        o_ok = _kiz_vs_qty_ok(o_kiz_n, o_qty)
+        n_ok = _kiz_vs_qty_ok(n_kiz_n, n_qty)
+
+        # обе версии корректны (или КИЗ нет в обеих) — OK
+        if o_ok in (None, True) and n_ok in (None, True):
+            continue
+
+        # --- классификация: где именно несовпадение ---
+        if o_ok is False and n_ok is False:
+            errors.append(
+                f'{prefix}ks={ks}: КИЗ/qty не совпадает в ОБЕИХ версиях '
+                f'(old: kiz={o_kiz_n}, qty={o_qty}; '
+                f'new: kiz={n_kiz_n}, qty={n_qty})'
+            )
+        elif o_ok is False:
+            errors.append(
+                f'{prefix}ks={ks}: КИЗ/qty не совпадает в old '
+                f'(kiz={o_kiz_n}, qty={o_qty}; '
+                f'new корректно: kiz={n_kiz_n}, qty={n_qty})'
+            )
+        elif n_ok is False:
+            errors.append(
+                f'{prefix}ks={ks}: КИЗ/qty не совпадает в new '
+                f'(kiz={n_kiz_n}, qty={n_qty}; '
+                f'old корректно: kiz={o_kiz_n}, qty={o_qty})'
+            )
+        else:
+            # запасная ветка: сюда попасть не должны
+            errors.append(
+                f'{prefix}ks={ks}: неклассифицированная комбинация КИЗ/qty '
+                f'(old: kiz={o_kiz_n}, qty={o_qty}, ok={o_ok}; '
+                f'new: kiz={n_kiz_n}, qty={n_qty}, ok={n_ok})'
+            )
+
+    return errors
+
+
 def _group_by_ks(items):
     """Группировка по ks — стабильному ключу позиции."""
     groups = {}
@@ -141,7 +233,7 @@ def _group_items(items: List[dict]) -> Dict[Tuple, List[dict]]:
     return groups
 
 
-def compare_items(old_items: List[dict], new_items: List[dict]) -> dict:
+def compare_items(old_items: List[dict], new_items: List[dict], bill_no=None) -> dict:
     """
     Сравнение двух списков сериализованных BillItem.
 
@@ -178,14 +270,14 @@ def compare_items(old_items: List[dict], new_items: List[dict]) -> dict:
     )
     if abs(report['old_sum_nds'] - report['new_sum_nds']) > 0.01:
         report['errors'].append(
-            f'ИТОГО с НДС: old={report["old_sum_nds"]:.2f}, '
+            f'bill={bill_no} ИТОГО с НДС: old={report["old_sum_nds"]:.2f}, '
             f'new={report["new_sum_nds"]:.2f}, '
             f'diff={report["new_sum_nds"] - report["old_sum_nds"]:+.2f}'
         )
 
     if len(old_items) != len(new_items):
         report['warnings'].append(
-            f'Кол-во строк отличается: old={len(old_items)}, '
+            f'bill={bill_no} Кол-во строк отличается: old={len(old_items)}, '
             f'new={len(new_items)} (ожидаемо при разбиении по ГТД)'
         )
 
@@ -202,14 +294,16 @@ def compare_items(old_items: List[dict], new_items: List[dict]) -> dict:
 
         if not o:
             report['warnings'].append(
-                f'ks={ks}: ТОЛЬКО в new ({len(n)} строк, сумма с НДС='
-                f'{sum(float(x.get("total_with_vat") or 0) for x in n):.2f}) '
-                f'— проверить, ожидаемое ли это появление'
+                f'bill={bill_no} ks={ks}: ТОЛЬКО в new ({len(n)} строк, '
+                f'сумма с НДС='
+                f'{sum(float(x.get("total_with_vat") or 0) for x in n):.2f})'
             )
             continue
+
         if not n:
             report['errors'].append(
-                f'ks={ks}: ТОЛЬКО в old ({len(o)} строк, сумма с НДС='
+                f'bill={bill_no} ks={ks}: ТОЛЬКО в old ({len(o)} строк, '
+                f'сумма с НДС='
                 f'{sum(float(x.get("total_with_vat") or 0) for x in o):.2f}) '
                 f'— позиция потеряна в new!'
             )
@@ -329,7 +423,7 @@ def compare_items(old_items: List[dict], new_items: List[dict]) -> dict:
 
         if group_diffs:
             report['errors'].append(
-                f'ks={ks}: ' + '; '.join(group_diffs)
+                f'bill={bill_no} ks={ks}: ' + '; '.join(group_diffs)
             )
         else:
             report['matched_keys'] += 1
@@ -345,9 +439,17 @@ def compare_items(old_items: List[dict], new_items: List[dict]) -> dict:
             o_only = sorted(set(o_kiz) - set(n_kiz))
             n_only = sorted(set(n_kiz) - set(o_kiz))
             report['warnings'].append(
-                f'ks={ks} КИЗ: old-only({len(o_only)})={o_only[:5]}, '
+                f'bill={bill_no} ks={ks} КИЗ: old-only({len(o_only)})={o_only[:5]}, '
                 f'new-only({len(n_only)})={n_only[:5]}'
             )
+
+    # ------------------------------------------------------------------
+    # Независимая проверка «КИЗ == кол-во» для old и new
+    # ------------------------------------------------------------------
+    kiz_qty_errors = check_kiz_vs_qty(
+        old_items, new_items, bill_no=bill_no
+    )
+    report['errors'].extend(kiz_qty_errors)
 
     return report
 
@@ -369,7 +471,7 @@ _HEADER_KEYS = (
 )
 
 
-def compare_bills(old_d: dict, new_d: dict) -> dict:
+def compare_bills(old_d: dict, new_d: dict, bill_no: Any = None) -> dict:
     """
     Сравнение двух сериализованных BillData.
     header_diffs — расхождения в шапке (ожидается 0 — шапка не менялась).
@@ -386,6 +488,7 @@ def compare_bills(old_d: dict, new_d: dict) -> dict:
     report['items_report'] = compare_items(
         old_d.get('items') or [],
         new_d.get('items') or [],
+        bill_no=bill_no,
     )
     return report
 
@@ -471,7 +574,7 @@ def cmd_compare(args) -> int:
         with open(new_files[bill_id], encoding='utf-8') as f:
             new_d = json.load(f)
 
-        report = compare_bills(old_d, new_d)
+        report = compare_bills(old_d, new_d, bill_no=bill_id)
         all_reports[bill_id] = report
         ir = report['items_report']
 
@@ -484,6 +587,13 @@ def cmd_compare(args) -> int:
             bills_warn.append(bill_id)
         else:
             bills_ok.append(bill_id)
+
+        if has_errors or has_warnings:
+            logger.warning(
+                'bill=%s | items: old=%d new=%d | errors=%d warn=%d',
+                bill_id, ir['old_count'], ir['new_count'],
+                len(ir['errors']), len(ir['warnings']),
+            )
 
         if has_errors or has_warnings or args.verbose:
             logger.info('─' * 70)
