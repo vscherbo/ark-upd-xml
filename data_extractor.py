@@ -860,9 +860,9 @@ class DataExtractor:
                 _add(primary_map, row['key'], row['kiz'])
 
             sql_refine = """
-                SELECT sp."КодПозиции"                   AS key,
-                       i.gtd,
-                       string_agg(DISTINCT em.mark, '^') AS kiz
+                SELECT sp."КодПозиции"                    AS key,
+                       i1.gtd,
+                       string_agg(DISTINCT em.mark, '^')  AS kiz
                   FROM arc_energo."Содержание счета" sp
                   JOIN arc_energo."Содержание счета" ss
                        ON (COALESCE(sp."КодСодержания", 0) = COALESCE(ss."КодСодержания", 0)
@@ -870,23 +870,23 @@ class DataExtractor:
                       AND ss."№ счета" = %s
                   JOIN arc_energo."Расход" r
                        ON r."КодПозиции" = ss."КодПозиции"
-                      AND r."Счет"       = %s
+                      AND r."Счет" = %s
                       AND r."Кому"::text = 'Клиенту по cчету'
-                      AND r."Отгружено"  > 0
-                  JOIN arc_energo."Количество" wh
+                      AND r."Отгружено" > 0
+                  LEFT JOIN arc_energo."Количество" wh
                        ON wh."КодКоличества" = r."КодКоличества"
-                  JOIN arc_energo."Приход" p
+                  LEFT JOIN arc_energo."Приход" p
                        ON p."КодПрихода" = wh."КодПрихода"
-                  JOIN invoice i
-                       ON i.order_id = p.order_id
-                      AND i.gtd IS NOT NULL
-                  JOIN invoice_item it
-                       ON it.inv_id = i.id
-                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN (
+                       SELECT i.order_id, i.gtd, it.ks
+                         FROM invoice i
+                         JOIN invoice_item it ON it.inv_id = i.id
+                        WHERE i.gtd IS NOT NULL
+                  ) i1 ON i1.order_id = p.order_id AND i1.ks = p."КодСодержания"
                   LEFT JOIN arc_energo."entering_marked" em
                        ON em."КодОтгрузки" = r."КодОтгрузки"
                  WHERE sp."№ счета" = %s
-                 GROUP BY sp."КодПозиции", i.gtd
+                 GROUP BY sp."КодПозиции", i1.gtd
             """
             for row in self.pg.fetch_all(
                 sql_refine, (parent_bill, parent_bill, bill_no)
@@ -921,9 +921,9 @@ class DataExtractor:
                 _add(primary_map, row['key'], row['kiz'])
 
             sql_refine = """
-                SELECT bc."КодСодержания"                  AS key,
-                       i.gtd,
-                       string_agg(DISTINCT em.mark, '^')   AS kiz
+                SELECT bc."КодСодержания"                 AS key,
+                       i1.gtd,
+                       string_agg(DISTINCT em.mark, '^')  AS kiz
                   FROM arc_energo."Содержание счета" bc
                   JOIN arc_energo."Расход" r
                        ON r."Счет" IN (SELECT tb.client_bill
@@ -931,21 +931,21 @@ class DataExtractor:
                                         WHERE tb.transit_bill = %s)
                       AND r."Отгружено" > 0
                       AND r."Кому" <> 'Перетусовка'
-                  JOIN arc_energo."Количество" wh
-                       ON wh."КодКоличества"  = r."КодКоличества"
+                  LEFT JOIN arc_energo."Количество" wh
+                       ON wh."КодКоличества" = r."КодКоличества"
                       AND wh."КодСодержания" = bc."КодСодержания"
-                  JOIN arc_energo."Приход" p
+                  LEFT JOIN arc_energo."Приход" p
                        ON p."КодПрихода" = wh."КодПрихода"
-                  JOIN invoice i
-                       ON i.order_id = p.order_id
-                      AND i.gtd IS NOT NULL
-                  JOIN invoice_item it
-                       ON it.inv_id = i.id
-                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN (
+                       SELECT i.order_id, i.gtd, it.ks
+                         FROM invoice i
+                         JOIN invoice_item it ON it.inv_id = i.id
+                        WHERE i.gtd IS NOT NULL
+                  ) i1 ON i1.order_id = p.order_id AND i1.ks = p."КодСодержания"
                   LEFT JOIN arc_energo."entering_marked" em
                        ON em."КодОтгрузки" = r."КодОтгрузки"
                  WHERE bc."№ счета" = %s
-                 GROUP BY bc."КодСодержания", i.gtd
+                 GROUP BY bc."КодСодержания", i1.gtd
             """
             for row in self.pg.fetch_all(sql_refine, (bill_no, bill_no)):
                 _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
@@ -974,30 +974,30 @@ class DataExtractor:
                 _add(primary_map, row['key'], row['kiz'])
 
             sql_refine = """
-                SELECT bc."КодПозиции"                   AS key,
-                       i.gtd,
-                       string_agg(DISTINCT em.mark, '^') AS kiz
+                SELECT bc."КодПозиции"                    AS key,
+                       i1.gtd,
+                       string_agg(DISTINCT em.mark, '^')  AS kiz
                   FROM arc_energo."Содержание счета" bc
                   JOIN arc_energo."Расход" r
                        ON r."Счет" = bc."№ счета"
                       AND r."КодПозиции" = bc."КодПозиции"
                       AND r."Отгружено" > 0
                       AND r."Кому" <> 'Перетусовка'
-                  JOIN arc_energo."Количество" wh
+                  LEFT JOIN arc_energo."Количество" wh
                        ON wh."КодКоличества" = r."КодКоличества"
                       AND wh."КодСодержания" = bc."КодСодержания"
-                  JOIN arc_energo."Приход" p
+                  LEFT JOIN arc_energo."Приход" p
                        ON p."КодПрихода" = wh."КодПрихода"
-                  JOIN invoice i
-                       ON i.order_id = p.order_id
-                      AND i.gtd IS NOT NULL
-                  JOIN invoice_item it
-                       ON it.inv_id = i.id
-                      AND it.ks = p."КодСодержания"
+                  LEFT JOIN (
+                       SELECT i.order_id, i.gtd, it.ks
+                         FROM invoice i
+                         JOIN invoice_item it ON it.inv_id = i.id
+                        WHERE i.gtd IS NOT NULL
+                  ) i1 ON i1.order_id = p.order_id AND i1.ks = p."КодСодержания"
                   LEFT JOIN arc_energo."entering_marked" em
                        ON em."КодОтгрузки" = r."КодОтгрузки"
                  WHERE bc."№ счета" = %s
-                 GROUP BY bc."КодПозиции", i.gtd
+                 GROUP BY bc."КодПозиции", i1.gtd
             """
             for row in self.pg.fetch_all(sql_refine, (bill_no,)):
                 _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
