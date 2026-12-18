@@ -301,6 +301,83 @@ def _compose_extra_info(row: Dict[str, Any]) -> Optional[str]:
     info = "; ".join(parts)
     return _truncate(info, _XSD_LIMITS_RF["extra_info"])
 
+
+def _kiz_field(item, key):
+    """
+    Универсальный доступ к полю: работает и с dict (сериализованный
+    BillItem из JSON в compare_bill_impls), и с объектом BillItem.
+    """
+    if isinstance(item, dict):
+        return item.get(key)
+    return getattr(item, key, None)
+
+
+def check_kiz_consistency(items, bill_no=None) -> List[str]:
+    """
+    Проверка правил маркировки (КИЗ) для позиций УПД.
+
+    Правила:
+      1. Если по какому-либо КС (ks) есть хотя бы одна строка с КИЗ,
+         то ВСЕ строки этого КС должны быть промаркированы.
+         Нельзя «частично маркировать»: товар либо требует маркировки,
+         либо нет — это свойство товара (ks), а не партии.
+      2. В каждой промаркированной строке кол-во КИЗ должно точно
+         равняться количеству товара в этой строке.
+      3. Количество — целое (дробных не бывает); если строка
+         маркируется, qty должно быть целым.
+
+    Args:
+        items:  список позиций (BillItem или dict) с полями
+                `ks`, `quantity`, `kiz_list`.
+        bill_no: номер счёта для префикса в сообщениях (опционально).
+
+    Returns:
+        Список описаний нарушений. Пустой список — всё корректно.
+    """
+    violations: List[str] = []
+    prefix = f'bill={bill_no} ' if bill_no is not None else ''
+
+    by_ks: Dict[Any, List[Any]] = {}
+    for it in items:
+        ks = _kiz_field(it, 'ks')
+        by_ks.setdefault(ks, []).append(it)
+
+    for ks, rows in by_ks.items():
+        # Помечен ли КС хотя бы в одной строке?
+        has_any_kiz = any(
+            len(_kiz_field(r, 'kiz_list') or []) > 0 for r in rows
+        )
+        if not has_any_kiz:
+            continue  # товар не маркируется — норма
+
+        # КС маркируется. Каждая строка должна иметь правильное кол-во КИЗ.
+        for i, r in enumerate(rows, start=1):
+            kiz_n = len(_kiz_field(r, 'kiz_list') or [])
+            qty_raw = _kiz_field(r, 'quantity')
+            try:
+                qty_f = float(qty_raw) if qty_raw is not None else 0.0
+            except (TypeError, ValueError):
+                qty_f = 0.0
+
+            if kiz_n == 0:
+                violations.append(
+                    f'{prefix}ks={ks} строка #{i} (qty={qty_raw}): '
+                    f'без КИЗ, хотя у КС есть маркированные строки '
+                    f'— частичное маркирование недопустимо'
+                )
+            elif not qty_f.is_integer():
+                violations.append(
+                    f'{prefix}ks={ks} строка #{i} (qty={qty_raw}): '
+                    f'нецелое количество для маркируемого товара'
+                )
+            elif kiz_n != int(qty_f):
+                violations.append(
+                    f'{prefix}ks={ks} строка #{i}: КИЗ={kiz_n}, '
+                    f'ожидалось {int(qty_f)} (qty={qty_raw})'
+                )
+
+    return violations
+
 # ======================================================================
 # Курсор и менеджер подключений
 # ======================================================================
@@ -825,9 +902,17 @@ class DataExtractor:
         primary_map: Dict[Any, List[str]] = {}
         refinement_map: Dict[Tuple[Any, Optional[str]], List[str]] = {}
 
-        def _add(m, key, raw):
+        def _add(m, key, raw, allow_empty: bool = False):
+            """
+            allow_empty=False — только непустые (для primary_map: union по kp,
+                                пустые не должны перетирать непустые записи).
+            allow_empty=True  — добавлять и пустые (для refinement_map: партия
+                                с 0 КИЗ должна быть «подтверждена», чтобы
+                                lookup не провалился в primary и не подхватил
+                                чужие КИЗ).
+            """
             kiz_list = [x for x in (raw or '').split('^') if x]
-            if kiz_list:
+            if kiz_list or allow_empty:
                 m[key] = kiz_list
 
         # ------------------------------------------------------------------
@@ -891,7 +976,7 @@ class DataExtractor:
             for row in self.pg.fetch_all(
                 sql_refine, (parent_bill, parent_bill, bill_no)
             ):
-                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
+                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'], allow_empty=True)
 
         # ------------------------------------------------------------------
         # TRANSFER (48*): key = ks = bc."КодСодержания"
@@ -948,7 +1033,7 @@ class DataExtractor:
                  GROUP BY bc."КодСодержания", i1.gtd
             """
             for row in self.pg.fetch_all(sql_refine, (bill_no, bill_no)):
-                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
+                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'], allow_empty=True)
 
         # ------------------------------------------------------------------
         # NORMAL: key = kp = bc."КодПозиции"
@@ -1000,7 +1085,7 @@ class DataExtractor:
                  GROUP BY bc."КодПозиции", i1.gtd
             """
             for row in self.pg.fetch_all(sql_refine, (bill_no,)):
-                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'])
+                _add(refinement_map, (row['key'], row.get('gtd')), row['kiz'], allow_empty=True)
 
         logger.info(
             "KIZ map (bill=%s, kind=%s): primary=%d, refinement=%d",
@@ -1524,6 +1609,20 @@ class DataExtractor:
                     dt_num=gtd,
                     kiz_list=kiz_list or [],
                 )
+            )
+
+        # ------------------------------------------------------------------
+        # 9.1. Проверка правил маркировки (КИЗ)
+        # ------------------------------------------------------------------
+        # Нарушение = нельзя формировать XML: это нарушение правил
+        # маркировки, а не косметическая проблема. Падаем с понятным
+        # сообщением — cli_client ловит ValueError и выходит с кодом 1.
+        kiz_violations = check_kiz_consistency(items, bill_no=bill_no)
+        if kiz_violations:
+            raise ValueError(
+                f"Нарушение правил маркировки (КИЗ) в счёте {bill_no} "
+                f"({len(kiz_violations)} нарушений):\n  "
+                + "\n  ".join(kiz_violations)
             )
 
         # ------------------------------------------------------------------

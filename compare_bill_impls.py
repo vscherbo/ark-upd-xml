@@ -41,6 +41,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from data_extractor import DataExtractor, check_kiz_consistency
+
 logger = logging.getLogger('compare_bill_impls')
 
 
@@ -113,98 +115,6 @@ def _tokens(s):
     if not s:
         return set()
     return set(re.findall(r'\w+', s.lower()))
-
-
-def _kiz_counts_by_ks(items: List[dict]) -> Dict[Any, Tuple[int, float]]:
-    """
-    Агрегаты по ks: (кол-во КИЗ, сумма quantity).
-    Для проверки «на каждый ли экземпляр есть КИЗ».
-    """
-    agg: Dict[Any, Tuple[int, float]] = {}
-    for it in items:
-        ks = it.get('ks')
-        kiz_n = len(it.get('kiz_list') or [])
-        qty = float(it.get('quantity') or 0)
-        k, q = agg.get(ks, (0, 0.0))
-        agg[ks] = (k + kiz_n, q + qty)
-    return agg
-
-
-def _kiz_vs_qty_ok(kiz_n: int, qty: float) -> Optional[bool]:
-    """
-    True  — КИЗ есть, их кол-во точно равно qty;
-    False — КИЗ есть, кол-во не совпадает с qty;
-    None  — КИЗ нет (товар не маркируется — нормально).
-
-    Количества — только целые (дробных не бывает), поэтому сравнение
-    точное. Если qty не целое — это тоже False (аномалия данных).
-    """
-    if kiz_n == 0:
-        return None
-    if not float(qty).is_integer():
-        return False
-    return kiz_n == int(qty)
-
-
-def check_kiz_vs_qty(
-    old_items: List[dict], new_items: List[dict], bill_no: Any = None
-) -> List[str]:
-    """
-    Независимая проверка «кол-во КИЗ == кол-во товара по ks» для каждой
-    версии отдельно. Возвращает список ошибок.
-
-    ЛЮБОЕ несовпадение КИЗ/qty — error, независимо от того, в old оно,
-    в new, или в обеих версиях. Это не регрессия переделки, а ошибка в
-    данных/другом коде; в сообщении помечаем, где именно.
-    """
-    errors: List[str] = []
-    prefix = f'bill={bill_no} ' if bill_no is not None else ''
-
-    old_agg = _kiz_counts_by_ks(old_items)
-    new_agg = _kiz_counts_by_ks(new_items)
-
-    for ks in sorted(
-        set(old_agg) | set(new_agg),
-        key=lambda x: str(x) if x is not None else '',
-    ):
-        o_kiz_n, o_qty = old_agg.get(ks, (0, 0.0))
-        n_kiz_n, n_qty = new_agg.get(ks, (0, 0.0))
-
-        o_ok = _kiz_vs_qty_ok(o_kiz_n, o_qty)
-        n_ok = _kiz_vs_qty_ok(n_kiz_n, n_qty)
-
-        # обе версии корректны (или КИЗ нет в обеих) — OK
-        if o_ok in (None, True) and n_ok in (None, True):
-            continue
-
-        # --- классификация: где именно несовпадение ---
-        if o_ok is False and n_ok is False:
-            errors.append(
-                f'{prefix}ks={ks}: КИЗ/qty не совпадает в ОБЕИХ версиях '
-                f'(old: kiz={o_kiz_n}, qty={o_qty}; '
-                f'new: kiz={n_kiz_n}, qty={n_qty})'
-            )
-        elif o_ok is False:
-            errors.append(
-                f'{prefix}ks={ks}: КИЗ/qty не совпадает в old '
-                f'(kiz={o_kiz_n}, qty={o_qty}; '
-                f'new корректно: kiz={n_kiz_n}, qty={n_qty})'
-            )
-        elif n_ok is False:
-            errors.append(
-                f'{prefix}ks={ks}: КИЗ/qty не совпадает в new '
-                f'(kiz={n_kiz_n}, qty={n_qty}; '
-                f'old корректно: kiz={o_kiz_n}, qty={o_qty})'
-            )
-        else:
-            # запасная ветка: сюда попасть не должны
-            errors.append(
-                f'{prefix}ks={ks}: неклассифицированная комбинация КИЗ/qty '
-                f'(old: kiz={o_kiz_n}, qty={o_qty}, ok={o_ok}; '
-                f'new: kiz={n_kiz_n}, qty={n_qty}, ok={n_ok})'
-            )
-
-    return errors
 
 
 def _group_by_ks(items):
@@ -449,12 +359,28 @@ def compare_items(old_items: List[dict], new_items: List[dict], bill_no=None) ->
             )
 
     # ------------------------------------------------------------------
-    # Независимая проверка «КИЗ == кол-во» для old и new
+    # Независимая проверка правил маркировки (КИЗ) — old и new отдельно
     # ------------------------------------------------------------------
-    kiz_qty_errors = check_kiz_vs_qty(
-        old_items, new_items, bill_no=bill_no
-    )
-    report['errors'].extend(kiz_qty_errors)
+    old_kiz_violations = check_kiz_consistency(old_items, bill_no=bill_no)
+    new_kiz_violations = check_kiz_consistency(new_items, bill_no=bill_no)
+
+    for v in old_kiz_violations:
+        report['errors'].append(f'[old] КИЗ-консистентность: {v}')
+    for v in new_kiz_violations:
+        report['errors'].append(f'[new] КИЗ-консистентность: {v}')
+
+    # Дельта: регрессия / исправление
+    old_set = set(old_kiz_violations)
+    new_set = set(new_kiz_violations)
+    if not old_set and new_set:
+        report['errors'].append(
+            f'bill={bill_no} КИЗ-консистентность: new нарушает, old был OK '
+            f'— РЕГРЕССИЯ'
+        )
+    elif old_set and not new_set:
+        report['improvements'].append(
+            f'bill={bill_no} КИЗ-консистентность: new исправил нарушения old'
+        )
 
     return report
 
