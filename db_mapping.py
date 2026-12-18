@@ -170,6 +170,7 @@ class BillItem(BaseModel):
     country_origin: Optional[str] = Field(..., description="Краткое название страны")
     dt_num: Optional[str] = Field(..., description="Номер декларации на товары ДТ (б. ГТД)")
     kiz_list: List[str] = Field(default_factory=list, description="КИЗ (список)")
+    kiz_total_pcs: Optional[int] = None
     # Для прослеживаемости и др. можно добавить, но для примера достаточно.
 
 

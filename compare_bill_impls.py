@@ -442,6 +442,7 @@ def cmd_dump(args) -> int:
         use_json=False,
         address_format=args.address_format,
         edo_prefix=args.edo_prefix,
+        raise_on_kiz_violation=False,
     )
 
     ok, fail = 0, 0
