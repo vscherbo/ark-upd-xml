@@ -39,7 +39,7 @@ import sys
 from datetime import date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any, Dict, List, Tuple, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 logger = logging.getLogger('compare_bill_impls')
 
@@ -346,53 +346,58 @@ def compare_items(old_items: List[dict], new_items: List[dict], bill_no=None) ->
                     f'name: old={o_name!r}, new={n_name!r}'
                 )
 
-        # ---------- okei_code ----------
-        o_okei = _norm_missing(o_first.get('okei_code'))
-        n_okei = _norm_missing(n_first.get('okei_code'))
-        if o_okei is None and n_okei is not None:
+        # ---------- oksm: множества значений по группе ks ----------
+        o_oksm_set = {v for x in o if (v := x.get('oksm')) is not None}
+        n_oksm_set = {v for x in n if (v := x.get('oksm')) is not None}
+        o_lost = o_oksm_set - n_oksm_set
+        n_added = n_oksm_set - o_oksm_set
+        if o_lost:
+            group_diffs.append(f'oksm: потеряно {sorted(o_lost)}')
+        if n_added:
             report['improvements'].append(
-                f'ks={ks}: okei_code заполнено ({n_okei!r})'
-            )
-        elif o_okei is not None and n_okei is None:
-            group_diffs.append(
-                f'okei_code: потеряно (было {o_okei!r})'
-            )
-        elif o_okei != n_okei:
-            group_diffs.append(
-                f'okei_code: old={o_okei!r}, new={n_okei!r}'
+                f'ks={ks}: oksm добавлено {sorted(n_added)}'
             )
 
-        # ---------- oksm ----------
-        o_oksm = o_first.get('oksm')
-        n_oksm = n_first.get('oksm')
-        if o_oksm is None and n_oksm is not None:
-            report['improvements'].append(
-                f'ks={ks}: oksm заполнено ({n_oksm!r})'
-            )
-        elif o_oksm is not None and n_oksm is None:
-            group_diffs.append(f'oksm: потеряно (было {o_oksm!r})')
-        elif o_oksm != n_oksm:
+        # ---------- country_origin: множества, case-insensitive ----------
+        o_country_map = {}
+        for x in o:
+            v = _norm_missing(x.get('country_origin'))
+            if v is not None:
+                o_country_map[v.lower()] = v
+        n_country_map = {}
+        for x in n:
+            v = _norm_missing(x.get('country_origin'))
+            if v is not None:
+                n_country_map[v.lower()] = v
+        o_lost_c = set(o_country_map) - set(n_country_map)
+        n_added_c = set(n_country_map) - set(o_country_map)
+        if o_lost_c:
             group_diffs.append(
-                f'oksm: old={o_oksm!r}, new={n_oksm!r}'
+                f'country_origin: потеряно '
+                f'{[o_country_map[k] for k in sorted(o_lost_c)]}'
+            )
+        if n_added_c:
+            report['improvements'].append(
+                f'ks={ks}: country_origin добавлено '
+                f'{[n_country_map[k] for k in sorted(n_added_c)]}'
             )
 
-        # ---------- country_origin: case-insensitive ----------
-        o_country = _norm_missing(o_first.get('country_origin'))
-        n_country = _norm_missing(n_first.get('country_origin'))
-        if o_country is None and n_country is not None:
+        # ---------- okei_code: множества ----------
+        o_okei_set = {
+            v for x in o
+            if (v := _norm_missing(x.get('okei_code'))) is not None
+        }
+        n_okei_set = {
+            v for x in n
+            if (v := _norm_missing(x.get('okei_code'))) is not None
+        }
+        o_lost_o = o_okei_set - n_okei_set
+        n_added_o = n_okei_set - o_okei_set
+        if o_lost_o:
+            group_diffs.append(f'okei_code: потеряно {sorted(o_lost_o)}')
+        if n_added_o:
             report['improvements'].append(
-                f'ks={ks}: country_origin заполнено ({n_country!r})'
-            )
-        elif o_country is not None and n_country is None:
-            group_diffs.append(
-                f'country_origin: потеряно (было {o_country!r})'
-            )
-        elif (
-            o_country and n_country
-            and o_country.lower() != n_country.lower()
-        ):
-            group_diffs.append(
-                f'country_origin: old={o_country!r}, new={n_country!r}'
+                f'ks={ks}: okei_code добавлено {sorted(n_added_o)}'
             )
 
         # ---------- dt_num: множества ----------
