@@ -151,6 +151,8 @@ def main():
         bill_data = extractor.get_bill_data(args.bill_number)
     except ValueError as exc:
         logger.error("Ошибка данных: %s", exc)
+        err_str = str(exc)
+        print(err_str, file=sys.stderr, end='', flush=True)
         sys.exit(1)
     except Exception:
         logger.exception("Непредвиденная ошибка извлечения данных")
@@ -296,9 +298,9 @@ def _is_nfs_mounted(mount_point: Path) -> bool:
         return False
     return True
 
-def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str,
-                            edo_prefix: str | None = None) -> Path:
 
+def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str,
+                    edo_prefix: str | None = None) -> Path:
     """
     Каталог назначения.
     ТЕКУЩАЯ ИЕРАРХИЯ:  BASE_DIR/<seller>/<YYYY-MM-DD>/<bill_number>/
@@ -321,6 +323,7 @@ def _build_dest_dir(base_dir: Path, seller: str, run_date: str, bill_number: str
         return base_dir / seller / run_date  # проба новой иерархии
     return base_dir / seller / run_date / bill_number
 
+
 def _sha256(path: Path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -333,7 +336,7 @@ def _sha256(path: Path) -> str:
 # Основная функция
 # ----------------------------------------------------------------------------
 def cp_nfs(output_path, seller_firm: str, bill_number: str,
-                   edo_prefix: str | None = None) -> Path:
+           edo_prefix: str | None = None) -> Path:
     """
     Копирует XML-УПД на NFS-шару в автоматически создаваемый подкаталог:
         BASE_DIR/<seller_firm>/<сегодня YYYY-MM-DD>/<bill_number>/<filename>
@@ -413,7 +416,7 @@ def cp_nfs(output_path, seller_firm: str, bill_number: str,
         raise RuntimeError(f"Ошибка верификации копии {dest}: {e}") from e
 
     logger.info("Скопировано на NFS: %s -> %s", src, dest)
-    return dest    
+    return dest
 
 
 def _scp(arg_file):
