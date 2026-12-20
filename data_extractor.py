@@ -1111,9 +1111,18 @@ class DataExtractor:
                      row.get('kiz'), row.get('kiz_total_pcs'), allow_empty=True)
 
         logger.info(
-            "KIZ map (bill=%s, kind=%s): primary=%d, refinement=%d",
+            "KIZ map (bill=%s, kind=%s): primary=%d refinement=%d "
+            "primary_keys=%s refinement_keys=%s",
             bill_no, refine_kind, len(primary), len(refinement),
+            list(primary.keys()),
+            list(refinement.keys()),
         )
+        for k, (kl, pcs) in primary.items():
+            logger.debug("  primary[%s] = (%d kiz, pcs=%d) keys=%s",
+                         k, len(kl), pcs, [x[:20] for x in kl[:3]])
+        for k, (kl, pcs) in refinement.items():
+            logger.debug("  refinement[%s] = (%d kiz, pcs=%d)",
+                         k, len(kl), pcs)
         return primary, refinement, refine_kind
 
     # ------------------------------------------------------------------
@@ -1201,7 +1210,7 @@ class DataExtractor:
 
         # ------------------------------------------------------------------
         # ПАТЧ: rep.get_bill_list_gtd (чужая функция) может вернуть '-'
-        # вместо NULL в поле gtd. Трактовать '-' как NULL:
+        # вместо NULL в поле gtd, Страна. Трактовать '-' как NULL:
         #
         #   • refinement_map.get((key, None)) не найдётся → сработает
         #     fallback на primary_map (правильно: позиция без ГТД);
@@ -1213,12 +1222,14 @@ class DataExtractor:
         # Патчим здесь, до итерации: одна точка нормализации на все
         # downstream-потребители gtd.
         # ------------------------------------------------------------------
+        # ПАТЧ: чужая функция может возвращать '-' вместо NULL в gtd и Страна.
         for it in items_func:
-            if 'gtd' in it:
-                v = it['gtd']
-                if v is not None:
-                    s = str(v).strip()
-                    it['gtd'] = None if s in ('', '-') else s
+            for field in ('gtd', 'Страна'):
+                if field in it:
+                    v = it[field]
+                    if v is not None:
+                        s = str(v).strip()
+                        it[field] = None if s in ('', '-') else s
 
         # ------------------------------------------------------------------
         # ПАТЧ: rep.get_bill_list_*_gtd в invoice-подзапросе фильтрует
@@ -1549,6 +1560,8 @@ class DataExtractor:
         except ValueError:
             vat_rate_num = 0.22
 
+        from collections import defaultdict
+        row_kiz_pcs_by_key: Dict[Any, int] = defaultdict(int)
         items: List[BillItem] = []
         for idx, item in enumerate(items_func, start=1):
             kp = item.get("kp")
@@ -1556,19 +1569,60 @@ class DataExtractor:
             ks = item.get("ks")
 
             # --- КИЗ: refinement (key, gtd) → fallback primary (key) ---
+            #
+            # Логика:
+            #   • refinement hit                → source='refinement'
+            #   • refinement miss + primary hit → source='primary'
+            #     – если gtd!=None и есть kiz   → WARNING (аномалия)
+            #     – если gtd=None               → DEBUG (норма: функция не
+            #                                       знает ГТД, взяли все КИЗ ks)
+            #   • оба miss                      → source='none' → WARNING
             key = kp if refine_kind == 'kp' else ks
             entry = refinement_map.get((key, gtd))
+            source = 'refinement'
             if entry is None:
                 entry = primary_map.get(key)
-                if entry is not None and gtd and entry[0]:
+                if entry is None:
+                    source = 'none'
+                    entry = ([], 0)
                     logger.warning(
-                        "KIZ: refinement промах (key=%s, gtd=%r), взят primary "
-                        "(%d шт., pcs=%d), bill=%s",
-                        key, gtd, len(entry[0]), entry[1], bill_no,
+                        "KIZ: не найдено ни refinement, ни primary "
+                        "(bill=%s, kind=%s, key=%s, gtd=%r) — "
+                        "КИЗ для позиции будут пустыми",
+                        bill_no, refine_kind, key, gtd,
                     )
                 else:
-                    entry = ([], 0)
+                    source = 'primary'
+                    if gtd is not None and entry[0]:
+                        logger.warning(
+                            "KIZ: refinement промах (bill=%s, kind=%s, "
+                            "key=%s, gtd=%r) — взят primary "
+                            "(%d шт., pcs=%d)",
+                            bill_no, refine_kind, key, gtd,
+                            len(entry[0]), entry[1],
+                        )
+                    else:
+                        logger.debug(
+                            "KIZ: refinement промах (bill=%s, kind=%s, "
+                            "key=%s, gtd=%r), gtd=None — взят primary "
+                            "(%d шт., pcs=%d)",
+                            bill_no, refine_kind, key, gtd,
+                            len(entry[0]), entry[1],
+                        )
             kiz_list, kiz_total_pcs = entry
+            row_kiz_pcs_by_key[key] += kiz_total_pcs
+
+            # Диагностика: полный контекст обработки КИЗ для этой строки.
+            # На INFO — только когда КИЗ попали (или не попали) — видно по
+            # source. Для 48300199 увидим: source=primary, kiz_n=2, pcs=2.
+            logger.info(
+                "KIZ[%d/%d]: bill=%s kind=%s kp=%s ks=%s gtd=%r "
+                "source=%s kiz_n=%d pcs=%d shp=%s qnt=%s",
+                idx, len(items_func), bill_no, refine_kind,
+                kp, ks, gtd, source,
+                len(kiz_list or []), kiz_total_pcs,
+                item.get('shp'), item.get('qnt'),
+            )
 
             # --- Цена ---
             # items_func.price = ЦенаНДС (с НДС) — то же, что было price_with_vat
@@ -1645,6 +1699,17 @@ class DataExtractor:
         # маркировки, а не косметическая проблема. Падаем с понятным
         # сообщением — cli_client ловит ValueError и выходит с кодом 1.
         kiz_violations = check_kiz_consistency(items, bill_no=bill_no)
+        # Sanity: сумма pcs по всем строкам key должна равняться primary_map[key].
+        # Если разошлось — часть КИЗ потеряна или задвоена.
+        for key_s, (_kiz_list_p, pcs_p) in primary_map.items():
+            got = row_kiz_pcs_by_key.get(key_s, 0)
+            if got != pcs_p:
+                kiz_violations.append(
+                    f"bill={bill_no} key={key_s}: сумма pcs по строкам "
+                    f"({got}) != primary ({pcs_p}) — "
+                    f"вероятна потеря/задвоение КИЗ"
+                )
+
         if kiz_violations:
             msg = (
                 f"Нарушение правил маркировки (КИЗ) в счёте {bill_no} "
