@@ -64,6 +64,7 @@ DECLARE
     v_b_okpo             varchar;
     v_b_gp               varchar;
     v_b_legal_full_name  varchar;
+    v_b_inf_field1       integer;
 
     -- грузополучатель
     v_c_code    integer;

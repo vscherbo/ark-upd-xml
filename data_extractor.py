@@ -1518,7 +1518,7 @@ class DataExtractor:
                                 )
                                 if le_score < save_address.GP_LEGAL_ENTITY_THRESHOLD:
                                     consignee_is_same_legal_entity = False
-                                    logger.warning(
+                                    logger.error(
                                         "gp: грузополучатель, похоже, ДРУГОЕ "
                                         "юрлицо (prefix=%r, buyer=%r, score=%.1f)",
                                         prefix, buyer.name, le_score,
