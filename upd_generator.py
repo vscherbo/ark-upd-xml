@@ -342,13 +342,40 @@ class UpdGenerator:
                 f"(длина {len(data.buyer.inn)}, ожидается 10 или 12)"
             )
 
-        # Адрес грузополучателя — независимо от типа ИдСв
-        if data.buyer.address:
-            self._add_address(gr_pol, data.buyer.address)
+        # Адрес грузополучателя:
+        #   1. consignee_address (из gp) — если разрешён (в т.ч. placeholder)
+        #   2. buyer.address               — если gp не задан
+        #   3. placeholder                 — если оба None (не должно случаться)
+        if data.consignee_address:
+            gr_address = data.consignee_address
+            logger.debug(
+                "ГрузПолуч: используется адрес из gp "
+                "(consignee_address: region=%s)",
+                getattr(gr_address, "region_code", "?"),
+            )
+        elif data.buyer.address:
+            gr_address = data.buyer.address
+            logger.debug(
+                "ГрузПолуч: gp не задан — используется адрес покупателя",
+            )
         else:
+            gr_address = AddressRF(
+                region_code="77", region_name="не определён",
+            )
             logger.warning(
-                "У покупателя (грузополучателя) отсутствует адрес — "
-                "нарушит schematron при Функция=СЧФ/СЧФДОП"
+                "ГрузПолуч: и gp, и адрес покупателя отсутствуют — "
+                "используется placeholder",
+            )
+
+        self._add_address(gr_pol, gr_address)
+
+        # Проверка «то же юрлицо?»
+        if not data.consignee_is_same_legal_entity:
+            logger.warning(
+                "Грузополучатель отличается от покупателя "
+                "(consignee_is_same_legal_entity=False). "
+                "TODO: реализовать ветку с <ИдСв> грузополучателя — "
+                "сейчас <ИдСв> в <ГрузПолуч> берётся от покупателя."
             )
 
         # 3.2 Платёжно-расчётные документы (СвПРД)

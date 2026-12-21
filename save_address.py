@@ -77,10 +77,10 @@ ADDRESS_FIELDS = {
 
 @dataclass
 class DBConfig:
-    host: str = 'localhost'
+    host: str = 'vm-pg'
     port: str = '5432'
-    dbname: str = 'postgres'
-    user: str = 'postgres'
+    dbname: str = 'arc_energo'
+    user: str = 'arc_energo'
 
     @classmethod
     def from_ini(cls, path: str = DEFAULT_CONF_FILE,
@@ -88,7 +88,7 @@ class DBConfig:
         cfg = configparser.ConfigParser(allow_no_value=True)
         cfg.read(path)
         return cls(
-            host=cfg.get(section, 'host', fallback='localhost'),
+            host=cfg.get(section, 'host', fallback='vm-pg'),
             port=cfg.get(section, 'port', fallback='5432'),
             dbname=cfg.get(section, 'dbname', fallback='arc_energo'),
             user=cfg.get(section, 'user', fallback='arc_energo'),
@@ -349,15 +349,16 @@ GP_LEGAL_ENTITY_THRESHOLD = 60.0
 
 # Префиксы юрлиц/ИП в начале gp (лёгкая очистка).
 # Слово после префикса: в кавычках «...»/"..." ИЛИ 1–3 слова с заглавной.
+# Используется только как fallback, когда индекса в строке нет
 _GP_ORG_PREFIX_RE = re.compile(
-    r'^\s*(?:'
-    r'ООО|АО|ПАО|ЗАО|ОАО|ИП|ФГУП|ГУП|МУП|НКО|АНО|ТСЖ|ТСН|СНТ|ДНП'
+    r'^\s*\b(?:'
+    r'ООО|ПАО|ЗАО|ОАО|АО|ИП|ФГУП|ГУП|МУП|НКО|АНО|ТСЖ|ТСН|СНТ|ДНП'
     r'|Общество\s+с\s+ограниченной\s+ответственностью'
     r'|Акционерное\s+общество'
     r'|Публичное\s+акционерное\s+общество'
     r'|Закрытое\s+акционерное\s+общество'
     r'|Индивидуальный\s+предприниматель'
-    r')'
+    r')\b'
     r'(?:\s*["«][^"»]*["»])?'
     r'(?:\s+[А-ЯЁ][\w\-]+(?:\s+[А-ЯЁ][\w\-]+){0,2})?'
     r'[\s,;]*',
@@ -391,15 +392,83 @@ def _gp_strip_org_prefix(s: str) -> str:
 
 
 def gp_extract_org_prefix(raw: str) -> Optional[str]:
-    """Возвращает выделенный префикс юрлица (или None)."""
+    """Возвращает org-префикс (до индекса / до 'Адрес:') или None."""
     if not raw:
         return None
-    m = _GP_ORG_PREFIX_RE.match(raw.strip())
-    if not m:
-        return None
-    prefix = m.group(0).strip(' ,;')
-    logging.debug("gp: extracted org prefix=%r", prefix)
-    return prefix or None
+    org_prefix, _ = _gp_split_org_address(raw)
+    logging.debug("gp: extracted org prefix=%r", org_prefix)
+    return org_prefix
+
+
+# Маркер "Адрес:" (юр./факт./почтовый/доставки) в конце org-префикса —
+# принадлежит адресу, не имени организации. Убираем целиком, вместе
+# с окружающей пунктуацией.
+_GP_ADDRESS_LABEL_TAIL_RE = re.compile(
+    r'[,\s]*'
+    r'(?:(?:юр\.?|юридический|факт\.?|фактический|почтовый)\s+)?'
+    r'адрес'
+    r'(?:\s+доставки)?'
+    r'\s*[:\-]?[,\s]*$',
+    re.IGNORECASE,
+)
+
+
+def _gp_split_org_address(raw: str) -> Tuple[Optional[str], str]:
+    """
+    Разделяет gp на (org_prefix, address_part).
+
+    Стратегия:
+      1. Найти первый 6-значный индекс. Всё до него — head (org-префикс);
+         всё с него — address_part.
+      2. Из head убрать хвостовой маркер 'Адрес:' (юр./факт./почтовый/
+         'адрес доставки') вместе с окружающей пунктуацией.
+      3. Если индекса нет — fallback на _GP_ORG_PREFIX_RE (ловим
+         'ООО "..."' без индекса).
+      4. Если и regex не сработал — (None, raw).
+
+    Логика «префикс не извлечён» = org_prefix is None → считаем,
+    что грузополучатель — то же юрлицо, что и покупатель
+    (по договорённости).
+    """
+    if not raw or not raw.strip():
+        return None, raw or ''
+
+    raw = raw.strip()
+
+    # --- 1. По индексу (6 цифр) ---
+    m = re.search(r'\b\d{6}\b', raw)
+    if m:
+        head = raw[:m.start()].strip()
+        tail = raw[m.start():].strip()
+
+        # Убрать хвостовой маркер 'Адрес:' из head
+        head_no_label = _GP_ADDRESS_LABEL_TAIL_RE.sub('', head).strip(' ,;:—–-')
+
+        # Обрезать разделители по краям
+        head_final = head_no_label or None
+        logging.debug(
+            "gp: split by index → org_prefix=%r address_part[:80]=%r",
+            head_final, tail[:80],
+        )
+        return head_final, tail
+
+    # --- 2. Без индекса — regex org-префикса ---
+    m2 = _GP_ORG_PREFIX_RE.match(raw)
+    if m2 and m2.end() > 0:
+        prefix = m2.group(0).strip(' ,;') or None
+        tail = raw[m2.end():].lstrip(' ,;:')
+        logging.debug(
+            "gp: split by regex (no index) → org_prefix=%r "
+            "address_part[:80]=%r",
+            prefix, tail[:80],
+        )
+        return prefix, tail
+
+    # --- 3. Ничего не выделили ---
+    logging.debug(
+        "gp: split → no prefix, address_part[:80]=%r", raw[:80],
+    )
+    return None, raw
 
 
 def gp_extract_postal(s: str) -> Optional[str]:
@@ -408,10 +477,16 @@ def gp_extract_postal(s: str) -> Optional[str]:
 
 
 def gp_query_hash(raw: str) -> str:
-    """Стабильный ключ кэша (SHA-256 от нормализованной формы)."""
-    norm = _gp_norm_ws(raw).lower()
+    """
+    Стабильный ключ кэша — SHA-256 от нормализованной address_part
+    (без org-префикса и без 'Адрес:').
+
+    Семантика: кэш хранит разрешение АДРЕСА, а не строки gp.
+    Покупатели с одинаковым адресом (но разными org-префиксами) → один hit.
+    """
+    _, addr_part = _gp_split_org_address(raw)
+    norm = _gp_norm_ws(addr_part).lower()
     norm = _gp_apply_literal_fixes(norm)
-    norm = _gp_strip_org_prefix(norm)
     norm = re.sub(r'[^\w\s,.\-]', '', norm)
     norm = re.sub(r'\s+', ' ', norm).strip()
     return hashlib.sha256(norm.encode('utf-8')).hexdigest()
@@ -606,8 +681,9 @@ def _gp_normalize_for_score(s: str) -> str:
 def gp_clean_variants(raw: str) -> List[Tuple[str, str]]:
     """
     Варианты запроса к DaData в порядке возрастания агрессивности.
-    ВАЖНО: org-префикс убирается СРАЗУ — DaData адреса не ищет
-    по строкам, начинающимся с 'ООО ...' (проверено эмпирически).
+
+    ВАЖНО: org-префикс (и 'Адрес:') убираются СРАЗУ — DaData адреса
+    не ищет по строкам с 'ООО ...' / 'Адрес: ...' в начале.
     """
     if not raw:
         return []
@@ -621,20 +697,27 @@ def gp_clean_variants(raw: str) -> List[Tuple[str, str]]:
             seen.add(s)
             variants.append((name, s))
 
-    # 1. Strip org-префикс + literals (основной вариант)
-    v_stripped = _gp_apply_literal_fixes(_gp_strip_org_prefix(raw))
-    _add("strip_prefix", v_stripped)
+    org_prefix, address_part = _gp_split_org_address(raw)
+    logging.debug(
+        "gp: split → org_prefix=%r, address_part=%r",
+        org_prefix, (address_part or '')[:100],
+    )
 
-    # 2. Начиная с первого 6-значного индекса (агрессивный)
-    m = re.search(r'\b\d{6}\b', v_stripped)
-    if m:
-        _add("from_index", v_stripped[m.start():])
+    # 1. Основной вариант: address_part + literal fixes
+    v1 = _gp_apply_literal_fixes(_gp_norm_ws(address_part))
+    _add("strip_prefix", v1)
 
-    # 3. Всё после первой запятой
-    if ',' in v_stripped:
-        _add("after_comma", v_stripped.split(',', 1)[1])
+    # 2. Начиная с первого 6-значного индекса (на случай если split
+    #    не сработал, а индекс в строке всё-таки есть)
+    m = re.search(r'\b\d{6}\b', v1)
+    if m and m.start() > 0:
+        _add("from_index", v1[m.start():])
 
-    # 4. Fallback: как пришло (с literals-fixes, но без strip)
+    # 3. После первой запятой (агрессивнее)
+    if ',' in v1:
+        _add("after_comma", v1.split(',', 1)[1])
+
+    # 4. Fallback: оригинал (если всё остальное не сработало)
     _add("original", _gp_apply_literal_fixes(_gp_norm_ws(raw)))
 
     return variants
