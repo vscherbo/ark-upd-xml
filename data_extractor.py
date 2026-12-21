@@ -39,8 +39,8 @@ import errors
 import save_address
 import suggest_party
 from db_mapping import (AddressGAR, AddressRF, Bank, BillData, BillItem, Buyer,
-                        MchdData, NomerTip, PaymentDoc, Seller, Signer,
-                        SoprDoc, Tax, TipNaim, VidNaim, VidNaimKod)
+                        InfField1, MchdData, NomerTip, PaymentDoc, Seller,
+                        Signer, SoprDoc, Tax, TipNaim, VidNaim, VidNaimKod)
 from errors import build_model
 
 REGIONS_RU = {
@@ -1147,6 +1147,32 @@ class DataExtractor:
         consignee = j.get("consignee") or {}
         signatures = j.get("signatures") or {}
         contracts = j.get("contracts") or {}
+        # ------------------------------------------------------------------
+        # inf_field1 (СвВыбытияМАРК)
+        # ------------------------------------------------------------------
+        inf_field1 = None
+        inf_field1_raw = j.get("inf_field1")
+        if isinstance(inf_field1_raw, dict):
+            out_mark_raw = inf_field1_raw.get("out_mark")
+            if out_mark_raw is not None:
+                logger.debug(
+                    "inf_field1: out_mark=%r type=%s (bill=%s)",
+                    out_mark_raw, type(out_mark_raw).__name__, bill_no,
+                )
+                try:
+                    inf_field1 = InfField1(out_mark=int(out_mark_raw))
+                except (TypeError, ValueError) as exc:
+                    logger.warning(
+                        "inf_field1: не удалось сформировать "
+                        "(bill=%s, out_mark=%r, type=%s, exc=%r) — игнорируем",
+                        bill_no, out_mark_raw,
+                        type(out_mark_raw).__name__, exc,
+                    )
+        elif inf_field1_raw is not None:
+            logger.warning(
+                "inf_field1 имеет неожиданный тип %s — игнорируем (bill=%s)",
+                type(inf_field1_raw).__name__, bill_no,
+            )
 
         logger.debug("document=%s", document)
         logger.debug("signatures=%s", signatures)
@@ -2012,6 +2038,7 @@ class DataExtractor:
             dok_podtverzh_date=dok_podtverzh_date,
             sopr_docs=sopr_docs,
             consignee_address=consignee_address,
+            inf_field1=inf_field1,
         )
         return bill_data
 

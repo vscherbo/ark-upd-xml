@@ -393,7 +393,7 @@ _HEADER_KEYS = (
     'function', 'fact_housing_name', 'doc_name_operator',
     'seller', 'buyer', 'bank', 'tax',
     'signer', 'signers',
-    'payment_docs', 'sopr_docs',
+    'payment_docs', 'sopr_docs', 'inf_field1',
     'state_contract_number',
     'basis_doc_name', 'basis_doc_number', 'basis_doc_date',
     'operation_content', 'operation_type',

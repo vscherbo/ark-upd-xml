@@ -64,7 +64,6 @@ DECLARE
     v_b_okpo             varchar;
     v_b_gp               varchar;
     v_b_legal_full_name  varchar;
-    v_b_inf_field1       integer;
 
     -- грузополучатель
     v_c_code    integer;
@@ -86,6 +85,9 @@ DECLARE
     v_dogovor_type          integer;
     v_avans                 jsonb;
     v_bill_pp               jsonb;
+
+    -- инф. поле ФХЖ 1 (СвВыбытияМАРК)
+    v_inf_field1            jsonb;
 
     -- МЧД
     v_mchd_uuid           uuid;
@@ -273,6 +275,29 @@ BEGIN
             SELECT Адрес, ОКПО INTO v_c_address, v_c_okpo
             FROM Грузополучатель WHERE КодГрузополучателя = kg;
         END IF;
+    END IF;
+
+    ----------------------------------------------------------------
+    -- 6.1. ИнфПолФХЖ1/СвВыбытияМАРК
+    ----------------------------------------------------------------
+    -- Если у покупателя (Предприятия.Код = v_b_ent_code) есть статус
+    -- 'ЭДО: Ч3 конечный' — проставляем признак выбытия маркированной
+    -- продукции (СвВыбытияМАРК=1). Иначе v_inf_field1 остаётся NULL,
+    -- и <ИнфПолФХЖ1> в XML не генерируется.
+    --
+    -- v_b_ent_code — varchar (в SELECT из p.Код), для джойна с
+    -- "СоотношениеСтатуса"."КодПредприятия" (int4) явно кастим.
+    -- Для покупателя-физлица (kodp=223719) v_b_ent_code=NULL →
+    -- блок пропускается → v_inf_field1=NULL.
+    IF v_b_ent_code IS NOT NULL THEN
+        SELECT jsonb_build_object('out_mark', 1)
+        INTO v_inf_field1
+        FROM arc_energo."СоотношениеСтатуса" cs
+        JOIN arc_energo."Статус" s
+          ON s."КодСтатуса" = cs."СтатусПредприятия"
+        WHERE cs."КодПредприятия" = v_b_ent_code::integer
+          AND s."Статус" = 'ЭДО: Ч3 конечный'
+        LIMIT 1;
     END IF;
 
     ----------------------------------------------------------------
@@ -545,7 +570,8 @@ BEGIN
             'dogovor_type',          v_dogovor_type,
             'avans_list',            COALESCE(v_avans,   '[]'::jsonb),
             'bill_pp_list',          COALESCE(v_bill_pp, '[]'::jsonb)
-        )
+        ),
+        'inf_field1', v_inf_field1
     );
 END;
 $function$;

@@ -6,6 +6,7 @@ db_mapping.py - Модели данных для генерации УПД.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from datetime import date
 from typing import List, Literal, Optional, Union
 
@@ -188,6 +189,17 @@ class SoprDoc(BaseModel):
     extra_info: Optional[str] = Field(None, description="РеквДопСведДок")
 
 
+@dataclass
+class InfField1:
+    """Информационное поле факта хозяйственной жизни 1 (СвСчФакт/ИнфПолФХЖ1).
+
+    Сейчас единственный атрибут — out_mark (СвВыбытияМАРК):
+        1 — признак выбытия маркированной продукции.
+    Если поле None — узел <ИнфПолФХЖ1> в XML не генерируется.
+    """
+    out_mark: Optional[int] = None
+
+
 class BillData(BaseModel):
     """Полный набор данных для генерации УПД."""
     bill_number: str = Field(..., description="Номер счета (основания)")
@@ -237,12 +249,13 @@ class BillData(BaseModel):
     transport_info: Optional[str] = Field(None, description="Сведения о транспортировке")
     incoterms: Optional[str] = Field(None, description="Инкотермс (3 буквы)")
     incoterms_version: Optional[str] = Field(None, description="Версия Инкотермс (4 цифры)")
+    inf_field1: Optional[InfField1] = None
     sopr_docs: List[SoprDoc] = Field(
         default_factory=list,
         description="Сопроводительные документы (строка 5б — авансовые СФ)",
     )
     # Дополнительные информационные поля (ИнфПолФХЖ1,2,3) – можно добавить при необходимости
-    inf_field1: Optional[int] = Field(None, description="ИнфПолФХЖ1")
+    inf_field1: Optional[InfField1] = Field(None, description="ИнфПолФХЖ1")
     # Адрес грузополучателя из поля gp (Грузополучатель).
     # Если задан — используется в <ГрузПолуч>/<Адрес> вместо адреса покупателя.
     consignee_address: Optional[Union[AddressRF, AddressGAR]] = Field(

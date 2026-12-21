@@ -462,6 +462,22 @@ class UpdGenerator:
                 _set_opt(sopr_attrs, "РеквДопСведДок", sopr_doc.extra_info)
                 etree.SubElement(dop, "СопрДокФХЖ", **sopr_attrs)
 
+        # 3.7 ИнфПолФХЖ1 (СвВыбытияМАРК)
+        #     XSD: СвСчФакт/ИнфПолФХЖ1[@ИдФайлИнфПол] (minOccurs=0)
+        #          → ТекстИнф[@Идентиф, @Значен] (minOccurs=0, maxOccurs=unbounded)
+        #
+        #     По схеме порядок внутри СвСчФакт:
+        #       ДенИзм → ДопСвФХЖ1 → ИнфПолФХЖ1
+        #     Узел добавляется только если есть хотя бы один атрибут
+        #     (сейчас — только СвВыбытияМАРК). Если он None — не генерируем.
+        if data.inf_field1 is not None and data.inf_field1.out_mark is not None:
+            inf_pol = etree.SubElement(sv_sch, "ИнфПолФХЖ1")
+            etree.SubElement(
+                inf_pol, "ТекстИнф",
+                Идентиф="СвВыбытияМАРК",
+                Значен=str(data.inf_field1.out_mark),
+            )
+
         # 4. ТаблСчФакт
         tabl = etree.SubElement(doc, "ТаблСчФакт")
         total_without_vat = 0.0
