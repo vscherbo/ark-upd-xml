@@ -19,7 +19,13 @@ from pathlib import Path
 
 import paramiko
 
+# from astral_docs_lib import (ABONENT_TAGS, AstralApiError, AstralDocsClient,
+#                              AstralDocsError, AstralDraftError,
+#                              configure_logging, load_settings)
 from data_extractor import DataExtractor
+from doki_exporter.accounts import as_company_dict, get_account
+from doki_exporter.api import DEFAULT_BASE_URL, DokiClient, DokiError
+# from draft_uploader import AstralDraftsClient
 from filename_generator import FilenameGenerator
 from upd_generator import UpdGenerationError, UpdGenerator
 
@@ -65,6 +71,19 @@ def setup_logging(level_name: str, log_file: str | None) -> None:
         handler = logging.StreamHandler(sys.stdout)
         handler.setFormatter(formatter)
         root.addHandler(handler)
+
+
+def upload_draft(xml_path: Path, tag: str) -> str:
+    account = get_account(tag)                 # например "tdes"
+    company = as_company_dict(account)          # {'id': ..., 'inn': ..., 'shortName': ...}
+    client = DokiClient(os.environ["DOKI_ACCESS_TOKEN"],
+                        os.environ.get("DOKI_BASE_URL", DEFAULT_BASE_URL))
+    result = client.import_draft(xml_path,
+                                 abonent_id=str(company["id"]),
+                                 is_read_only=False)
+    return result["draftId"]                    # строка UUID
+
+# print("draftId =", upload_draft(Path("upd.xml"), "tdes"))
 
 
 def main():
@@ -192,6 +211,13 @@ def main():
         logger.exception("Непредвиденная ошибка при генерации УПД")
         sys.exit(2)
     else:
+        if bill_data.seller.firm == 'ТДЭС':  # test tdes only
+            try:
+                draft_id = upload_draft(output_path, 'tdes')
+                logger.info('Upload is OK, draft_id=%s', draft_id)
+            except Exception as ex:
+                logger.error('upload_draft Exception=%s', str(ex))
+
         # _scp(output_path)
         bill_no = str(bill_data.bill_number)
         bill_no = f'{bill_no[:4]}-{bill_no[4:]}'
