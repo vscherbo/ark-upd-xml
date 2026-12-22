@@ -1271,6 +1271,7 @@ class DataExtractor:
             (bill_no,),
         )
         bill_nakladnaya = nak_rows[0]["nak"] if nak_rows else None
+        logger.info(f'bill_no={bill_no}, bill_nakladnaya={bill_nakladnaya}')
 
         # ------------------------------------------------------------------
         # 2.1. КИЗ: отдельный запрос с сопоставлением по (kp, gtd)
@@ -1762,9 +1763,11 @@ class DataExtractor:
             #   • оба miss                      → source='none' → WARNING
             key = kp if refine_kind == 'kp' else ks
             entry = refinement_map.get((key, gtd))
+            logger.debug('loop refinement_map entry=%s', entry)
             source = 'refinement'
             if entry is None:
                 entry = primary_map.get(key)
+                logger.debug('loop primary_map entry=%s', entry)
                 if entry is None:
                     source = 'none'
                     entry = ([], 0)
@@ -1794,6 +1797,8 @@ class DataExtractor:
                         )
             kiz_list, kiz_total_pcs = entry
             row_kiz_pcs_by_key[key] += kiz_total_pcs
+            logger.debug(f'key={key}, kiz_total_pcs={kiz_total_pcs} \
+                    row_kiz_pcs_by_key[key]={row_kiz_pcs_by_key[key]}')
 
             # Диагностика: полный контекст обработки КИЗ для этой строки.
             # На INFO — только когда КИЗ попали (или не попали) — видно по
