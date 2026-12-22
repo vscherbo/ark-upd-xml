@@ -296,7 +296,9 @@ BEGIN
         JOIN arc_energo."Статус" s
           ON s."КодСтатуса" = cs."СтатусПредприятия"
         WHERE cs."КодПредприятия" = v_b_ent_code::integer
-          AND s."Статус" = 'ЭДО: Ч3 конечный'
+          AND (s."Статус" = 'ЭДО: Ч3 конечный' 
+            OR s."Статус" ILIKE '%ЭДО%Ч3%' 
+            OR s."Статус" ILIKE '%Ч3%ЭДО%')
         LIMIT 1;
     END IF;
 
