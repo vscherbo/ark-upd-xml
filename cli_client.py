@@ -73,8 +73,8 @@ def setup_logging(level_name: str, log_file: str | None) -> None:
         root.addHandler(handler)
 
 
-def upload_draft(xml_path: Path, tag: str) -> str:
-    account = get_account(tag)                 # например "tdes"
+def upload_draft(xml_path: Path, ru_tag: str) -> str:
+    account = get_account(ru_tag)                 # например "tdes" или "ТДЭС"
     company = as_company_dict(account)          # {'id': ..., 'inn': ..., 'shortName': ...}
     client = DokiClient(os.environ["DOKI_ACCESS_TOKEN"],
                         os.environ.get("DOKI_BASE_URL", DEFAULT_BASE_URL))
@@ -211,12 +211,12 @@ def main():
         logger.exception("Непредвиденная ошибка при генерации УПД")
         sys.exit(2)
     else:
-        if bill_data.seller.firm == 'ТДЭС':  # test tdes only
-            try:
-                draft_id = upload_draft(output_path, 'tdes')
-                logger.info('Upload is OK, draft_id=%s', draft_id)
-            except Exception as ex:
-                logger.error('upload_draft Exception=%s', str(ex))
+        # if bill_data.seller.firm == 'ТДЭС':  # test tdes only
+        try:
+            draft_id = upload_draft(output_path, bill_data.seller.firm)
+            logger.info('Upload is OK, draft_id=%s', draft_id)
+        except Exception as ex:
+            logger.error('upload_draft Exception=%s', str(ex))
 
         # _scp(output_path)
         bill_no = str(bill_data.bill_number)
