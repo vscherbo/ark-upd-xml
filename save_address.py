@@ -345,7 +345,7 @@ except ImportError:                                       # pragma: no cover
 
 GP_CACHE_TABLE = 'ext.gp_address_cache'
 GP_SIMILARITY_THRESHOLD = 65.0
-GP_LEGAL_ENTITY_THRESHOLD = 60.0
+GP_LEGAL_ENTITY_THRESHOLD = 75.0
 
 # Префиксы юрлиц/ИП в начале gp (лёгкая очистка).
 # Слово после префикса: в кавычках «...»/"..." ИЛИ 1–3 слова с заглавной.

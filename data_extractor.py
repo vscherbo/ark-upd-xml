@@ -391,6 +391,28 @@ def check_kiz_consistency(items, bill_no=None) -> List[str]:
 
     return violations
 
+
+def normalize_quotes(text: str) -> str:
+    """
+    Приводит все виды кавычек в строке к стандартным двойным кавычкам ".
+    Поддерживает: «», „”, ‘’, ’’, а также уже существующие ".
+    """
+    # Словарь замен: ключ — кавычка, значение — двойная кавычка
+    quote_map = {
+        '«': '"',
+        '»': '"',
+        '„': '"',
+        '“': '"',
+        '”': '"',
+        '‘': '"',
+        '’': '"',
+    }
+
+    # Быстрая замена через translate (работает быстрее регулярных выражений)
+    table = str.maketrans(quote_map)
+    return text.translate(table)
+
+
 # ======================================================================
 # Курсор и менеджер подключений
 # ======================================================================
@@ -1536,7 +1558,8 @@ class DataExtractor:
                             if prefix and buyer.name:
                                 from rapidfuzz import fuzz as _rf
                                 le_score = _rf.token_set_ratio(
-                                    prefix.lower(), buyer.name.lower(),
+                                    normalize_quotes(prefix.lower()),
+                                    normalize_quotes(buyer.name.lower()),
                                 )
                                 logger.debug(
                                     "gp: legal_entity check "
